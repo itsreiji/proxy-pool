@@ -11,7 +11,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use proxy_pool_core::{
-    config::{Capability, EndpointAuth, EndpointConfig, PoolConfig, PoolMember, RelayConfig},
+    config::{EndpointAuth, EndpointConfig, PoolConfig, RelayConfig},
     pool::Resolution,
     stats::EndpointStats,
     strategy::SelectionKey,
@@ -24,7 +24,7 @@ use tokio::{
 };
 
 use crate::{
-    pool::PoolRuntime,
+    pool::{PoolCapability, PoolRuntime},
     server::{ProxyBody, ProxyState, text_response},
 };
 
@@ -141,17 +141,7 @@ async fn connect_through_pool(
     host: &str,
     port: u16,
 ) -> Response<ProxyBody> {
-    let candidates: Vec<(&EndpointConfig, &PoolMember)> = pools
-        .registry
-        .members(pool)
-        .into_iter()
-        .filter(|(endpoint, member)| {
-            member.enabled
-                && endpoint.enabled
-                && endpoint.capabilities.contains(&Capability::Tunnel)
-                && pools.health.is_usable(&endpoint.id)
-        })
-        .collect();
+    let candidates = pools.eligible(pool, PoolCapability::Tunnel);
     if candidates.is_empty() {
         tracing::debug!(%host, port, pool = %pool.name, "CONNECT has no tunnel-capable endpoint");
         return text_response(
@@ -179,7 +169,7 @@ async fn connect_through_pool(
             break;
         }
         // An endpoint is tried at most 1 + max_retries times.
-        let available: Vec<(&EndpointConfig, &PoolMember)> = candidates
+        let available: Vec<_> = candidates
             .iter()
             .filter(|(endpoint, _)| {
                 tries.get(&endpoint.id).copied().unwrap_or(0)
@@ -191,18 +181,11 @@ async fn connect_through_pool(
             break;
         }
 
-        let selection_candidates: Vec<_> = available
-            .iter()
-            .map(|(endpoint, member)| pools.candidate(endpoint, member))
-            .collect();
         let key = SelectionKey {
             target: host,
             client: &peer,
         };
-        let Some(index) = pools
-            .selection
-            .select(pool, &selection_candidates, &key, Instant::now())
-        else {
+        let Some(index) = pools.select(pool, &available, &key, Instant::now()) else {
             break;
         };
         let (endpoint, _member) = available[index];

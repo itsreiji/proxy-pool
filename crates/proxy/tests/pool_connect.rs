@@ -579,6 +579,55 @@ async fn vercel_only_pool_is_rejected() {
 }
 
 #[tokio::test]
+async fn mixed_pool_connect_uses_only_tunnel_members() {
+    let echo = start_echo().await;
+    // The fetch-only member leads the member order, so a missing filter would
+    // select it first.
+    let fetch_worker = start_worker(Mode::Bridge, 204).await;
+    let tunnel_worker = start_worker(Mode::Bridge, 204).await;
+    let cfg = config(
+        vec![
+            endpoint("ep_fetch", &fetch_worker, vec![Capability::Fetch]),
+            endpoint("ep_tunnel", &tunnel_worker, vec![Capability::Tunnel]),
+        ],
+        vec![pool(
+            "pool_a",
+            Strategy::RoundRobin,
+            &["ep_fetch", "ep_tunnel"],
+        )],
+        vec![binding(&["pool_a"], false)],
+    );
+    let proxy = start_proxy(&cfg).await;
+
+    let (mut tunnel, status) = connect(proxy, echo.addr).await;
+    assert_eq!(status, 200, "the tunnel member carries the CONNECT");
+    exchange_ping(&mut tunnel).await;
+    assert_eq!(fetch_worker.attempts(), 0, "a fetch-only member is skipped");
+    assert_eq!(tunnel_worker.attempts(), 1);
+}
+
+#[tokio::test]
+async fn bound_pool_exhaustion_never_falls_back_to_legacy() {
+    let echo = start_echo().await;
+    let fetch_worker = start_worker(Mode::Bridge, 204).await;
+    let cfg = config(
+        vec![endpoint("ep_fetch", &fetch_worker, vec![Capability::Fetch])],
+        vec![pool("pool_a", Strategy::RoundRobin, &["ep_fetch"])],
+        // The pool is enabled, so it stays bound even with fallback allowed.
+        vec![binding(&["pool_a"], true)],
+    );
+    let proxy = start_proxy(&cfg).await;
+
+    let (_tunnel, status) = connect(proxy, echo.addr).await;
+    assert_eq!(
+        status, 502,
+        "a bound pool with no eligible member fails closed"
+    );
+    assert_eq!(echo.connections(), 0, "no direct connection is made");
+    assert_eq!(fetch_worker.attempts(), 0, "no fetch member is dialed");
+}
+
+#[tokio::test]
 async fn dead_endpoint_is_skipped() {
     let echo = start_echo().await;
     // A's health probe fails, so the monitor keeps it dead.

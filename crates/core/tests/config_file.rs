@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use proxy_pool_core::config::{Config, config_path_from};
+use proxy_pool_core::config::{Capability, Config, EndpointAuth, EndpointKind, config_path_from};
 use proxy_pool_core::error::Error;
+use proxy_pool_core::strategy::Strategy;
 
 #[test]
 fn save_then_load_roundtrips() {
@@ -38,6 +39,117 @@ fn missing_file_is_io_error() {
         Config::load(&dir.path().join("nope.toml")),
         Err(Error::Io(_))
     ));
+}
+
+#[test]
+fn full_pool_toml_loads_and_validates() {
+    let text = r#"
+schema = 1
+
+[web]
+bind = "127.0.0.1:8787"
+
+[proxy]
+bind = "127.0.0.1:3333"
+
+[relay]
+enabled = true
+url = "https://relay.example"
+token = "relay-token"
+
+[[endpoints]]
+id = "ep_0123456789abcdef"
+name = "primary"
+kind = "cloudflare"
+endpoint = "https://relay-1.example.workers.dev"
+capabilities = ["tunnel"]
+auth = { type = "token", token = "endpoint-token" }
+allowed_origins = ["https://app.example"]
+timeout_ms = 15000
+max_retries = 2
+max_concurrent = 8
+health_interval_s = 30
+
+[[endpoints]]
+id = "ep_fedcba9876543210"
+name = "edge"
+kind = "vercel"
+endpoint = "https://relay-2.example.vercel.app"
+capabilities = ["fetch"]
+auth = { type = "basic", user = "user", pass = "pass" }
+enabled = false
+
+[[pools]]
+id = "pool_0123456789abcdef"
+name = "default"
+strategy = "sticky"
+sticky_window_minutes = 10
+
+[[pools.members]]
+endpoint = "ep_0123456789abcdef"
+weight = 2
+
+[[pools.members]]
+endpoint = "ep_fedcba9876543210"
+
+[[bindings]]
+client = "*"
+pool_ids = ["pool_0123456789abcdef"]
+
+[[bindings]]
+client = "http"
+pool_ids = ["pool_0123456789abcdef"]
+allow_legacy_fallback = true
+"#;
+    let cfg: Config = toml::from_str(text).unwrap();
+    cfg.validate().unwrap();
+
+    assert_eq!(cfg.endpoints.len(), 2);
+    let first = &cfg.endpoints[0];
+    assert_eq!(first.id, "ep_0123456789abcdef");
+    assert_eq!(first.name, "primary");
+    assert_eq!(first.kind, EndpointKind::Cloudflare);
+    assert_eq!(first.capabilities, vec![Capability::Tunnel]);
+    assert_eq!(
+        first.auth,
+        EndpointAuth::Token {
+            token: "endpoint-token".into()
+        }
+    );
+    assert_eq!(first.allowed_origins, vec!["https://app.example"]);
+    assert_eq!(first.timeout_ms, 15000);
+    assert_eq!(first.max_retries, 2);
+    assert_eq!(first.max_concurrent, 8);
+    assert_eq!(first.health_interval_s, 30);
+    assert!(first.enabled);
+
+    let second = &cfg.endpoints[1];
+    assert_eq!(second.kind, EndpointKind::Vercel);
+    assert_eq!(second.capabilities, vec![Capability::Fetch]);
+    assert_eq!(
+        second.auth,
+        EndpointAuth::Basic {
+            user: "user".into(),
+            pass: "pass".into()
+        }
+    );
+    assert!(!second.enabled);
+    assert_eq!(second.timeout_ms, 20_000, "defaults fill missing fields");
+
+    assert_eq!(cfg.pools.len(), 1);
+    let pool = &cfg.pools[0];
+    assert_eq!(pool.strategy, Strategy::Sticky);
+    assert_eq!(pool.sticky_window_minutes, 10);
+    assert_eq!(pool.members.len(), 2);
+    assert_eq!(pool.members[0].weight, 2);
+    assert_eq!(pool.members[1].weight, 1, "member weight defaults to 1");
+    assert!(pool.enabled);
+
+    assert_eq!(cfg.bindings.len(), 2);
+    assert_eq!(cfg.bindings[0].client, "*");
+    assert!(!cfg.bindings[0].allow_legacy_fallback);
+    assert_eq!(cfg.bindings[1].client, "http");
+    assert!(cfg.bindings[1].allow_legacy_fallback);
 }
 
 #[test]

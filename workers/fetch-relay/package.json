@@ -1,0 +1,6 @@
+{
+  "name": "proxy-pool-fetch-relay",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --import ./test/register.mjs --test test/*.test.mjs && node --import ./test/production-register.mjs --test test/production.mjs" }
+}

@@ -94,6 +94,8 @@ binding fail closed with 502 until the fetch relay (M4).
 ### 2.1 Endpoint and pre-upgrade responses
 
 `GET /tunnel` with a WebSocket upgrade and `HEAD /health` are accepted.
+The table below describes the M3 tunnel behavior; M4 health/fetch changes are
+specified in section 2.7.
 
 | Condition | Status | Headers | Body |
 | --- | --- | --- | --- |
@@ -107,8 +109,8 @@ binding fail closed with 502 until the fetch relay (M4).
 | No auth header at all | `401` | `x-relay-auth: required` | `unauthorized` |
 | `Proxy-Authorization` with a non-Basic scheme | `401` | `x-relay-auth: required` | `unauthorized` |
 
-`/health` goes through the same `authorize` as `/tunnel`, so it answers the
-same 401/407/403 shapes; a successful probe is `204` with an empty body.
+`/health` now uses the shared fetch handler (section 2.7); a successful probe
+remains `204` with an empty body.
 
 ### 2.2 Credentials
 
@@ -180,8 +182,8 @@ remains a residual risk (`docs/relay.md`).
 
 ### 2.6 Fetch destination primitives (M4 Task 1)
 
-The core syntax and approval policy exist; fetch transport, provider handlers
-and proxy dispatch remain planned. Shared examples are in
+The core syntax and approval policy exist; provider handlers now implement the
+disabled contract in section 2.7. Fetch transport and proxy dispatch remain planned. Shared examples are in
 `tests/fixtures/fetch-contract.json`.
 
 - `x-relay-target`: exactly one canonical ASCII HTTPS origin, at most 2048
@@ -203,6 +205,43 @@ and proxy dispatch remain planned. Shared examples are in
   token or both Basic fields. These prerequisites do not prove provider safety.
   The relay must independently enforce public-only destination addresses at
   connection time and verify TLS identity; syntax approval is not that boundary.
+
+### 2.7 Shared fetch handler (M4 Task 2, provider egress disabled)
+
+Both adapters use `workers/fetch-relay/`. Only Cloudflare keeps `/tunnel`,
+unchanged. Fetch and health authenticate before body access or resolution.
+Exactly one complete token or Basic configuration is required (otherwise 403).
+Conflicting request credentials are 401. Other token and Basic failures retain
+401/407 challenges. Origin Authorization is distinct from relay auth.
+
+`MAGPIE_RELAY_ALLOWED_ORIGINS` is a JSON array of exact origins; absent/empty
+authorizes none and any invalid entry invalidates the list. Optional
+`MAGPIE_RELAY_BASE_PATH` places fetch and health beneath a configured base.
+See `workers/fetch-relay/README.md` for its restricted syntax.
+
+Authenticated HEAD health returns empty 204 without origin I/O. Other health
+methods are 405. Fetch uses section 2.6; invalid syntax is 400, unauthorized
+destinations 403, invalid methods/upgrades 405, unknown routes 404. No HTTP
+rewrite, CONNECT interception or direct fallback is introduced.
+
+Production fetch returns empty 502 `x-relay-error: safety-unavailable` for an
+otherwise approved request. There is no resolver or connector in the shipped
+egress module and no environment opt-in. Provider connection-time public-address
+and TLS identity enforcement is not yet verified. Health cannot establish it.
+
+Shared handler tests exercise a constrained in-process connector, never a
+provider: streamed request/response, no redirects/retry, bodyless methods and
+statuses, cancellation/EOF, denied mixed/private/reserved addresses, TLS failure,
+and header stripping. Both directions remove hop-by-hop/Connection-nominated
+headers, proxy credentials/challenges, forwarding identity, Host, Content-Length
+and all `x-relay-*`; allowed end-to-end headers and origin status are preserved.
+The internal connector derives authority/framing from the approved URL.
+Origin 3xx is returned without a second request. Relay errors have empty bodies
+and reserved sanitized `x-relay-error` classes; origin-supplied markers are removed.
+
+Vercel source packaging/routes and deployment remain Task 6. No live-provider
+success is claimed. The dated provider documentation review and remaining gate
+are in `workers/fetch-relay/README.md`.
 
 ## 3. CLI surface
 

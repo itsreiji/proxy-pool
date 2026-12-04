@@ -1,0 +1,6 @@
+{
+  "name": "proxy-pool-vercel-fetch",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --import ../fetch-relay/test/register.mjs --test test/*.test.mjs" }
+}

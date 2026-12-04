@@ -51,8 +51,8 @@ scheme has no known default port, or `relay: disabled`; never the credentials.
 
 ## Protocol
 
-Only `GET /tunnel` with `Upgrade: websocket` is accepted (plus the health
-route below); other requests get 404, 405 or 426. Auth failures happen before
+`GET /tunnel` with `Upgrade: websocket` is the tunnel route (plus the health
+and disabled fetch route below). Tunnel auth failures happen before
 the upgrade: 401 with `x-relay-auth: required`, or 407 with
 `Proxy-Authenticate: Basic realm="proxy-pool"` when Basic was attempted.
 
@@ -88,7 +88,7 @@ directions. Reads return partial frame payloads: no whole-tunnel buffering.
 ## Health route
 
 `HEAD /health` is the probe the pool health monitor sends (see
-`docs/pools.md`). It goes through the same `authorize` as `/tunnel` and never
+`docs/pools.md`). It uses the shared fetch-handler authentication and never
 opens a target socket; it only proves the Worker is reachable and the
 credential works.
 
@@ -99,6 +99,25 @@ credential works.
 - `403` when the Worker has no credential configured.
 
 Any other method on `/health` is `405`.
+
+M4 Task 2 makes health authenticate first. Its configuration must contain
+exactly one complete credential form; partial or conflicting forms are 403,
+and simultaneous token and Basic request headers are 401. `/tunnel` keeps its
+existing auth and behavior. Health failures now carry a sanitized
+`x-relay-error` marker and empty body.
+
+## Fetch handler, disabled provider egress (M4 Task 2)
+
+Cloudflare `/fetch` and the Vercel function adapter use
+`workers/fetch-relay/`. They authenticate before body access, apply their own
+exact HTTPS-origin approvals, and fail with 502 `safety-unavailable` before
+any resolution or dial because no provider connector has passed the safety
+gate. No setting enables production fetch. HEAD health remains 204 and must
+not be treated as proof of usable fetch. Local fake tests cover streaming,
+header isolation, no redirects, public-address classification and cancellation;
+they do not prove provider enforcement. Configuration and the current provider
+blocker are detailed in `workers/fetch-relay/README.md`. Proxy fetch dispatch
+and Vercel deployment remain later M4 tasks.
 
 ## Residual risk: DNS rebinding
 

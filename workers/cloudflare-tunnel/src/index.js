@@ -1,4 +1,5 @@
 import { connect } from "cloudflare:sockets";
+import { handleFetch } from "../../fetch-relay/src/index.js";
 
 const PROTOCOL_VERSION = 1;
 const HANDSHAKE_TIMEOUT_MS = 5000;
@@ -10,16 +11,8 @@ const decoder = new TextDecoder();
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/health") {
-      if (request.method !== "HEAD") {
-        return new Response("method not allowed", { status: 405 });
-      }
-      const denied = await authorize(request, env);
-      if (denied) return denied;
-      return new Response(null, { status: 204 });
-    }
     if (url.pathname !== "/tunnel") {
-      return new Response("not found", { status: 404 });
+      return handleFetch(request, env);
     }
     if (request.method !== "GET") {
       return new Response("method not allowed", { status: 405 });

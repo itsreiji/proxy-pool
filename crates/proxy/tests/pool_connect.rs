@@ -741,6 +741,63 @@ async fn absolute_form_unbound_with_pools_fails_closed() {
 }
 
 #[tokio::test]
+async fn global_attempt_cap_is_eight() {
+    let echo = start_echo().await;
+    let worker = start_worker_expecting(Mode::Bridge, 204, "wrong-token").await;
+    let mut ep = endpoint("ep_a", &worker, vec![Capability::Tunnel]);
+    // The per-endpoint bound alone would allow 1 + max_retries = 9 attempts.
+    ep.max_retries = 8;
+    ep.timeout_ms = 20_000;
+    let mut cfg = config(
+        vec![ep],
+        vec![pool("pool_a", Strategy::RoundRobin, &["ep_a"])],
+        vec![binding(&["pool_a"], false)],
+    );
+    // Long enough that the shared budget never cuts the attempts short.
+    cfg.proxy.connect_timeout_ms = 30_000;
+    let proxy = start_proxy(&cfg).await;
+
+    let (_tunnel, status) = connect(proxy, echo.addr).await;
+    assert_eq!(status, 502, "every attempt was refused");
+    assert_eq!(
+        worker.attempts(),
+        8,
+        "the global cap stops at eight attempts"
+    );
+}
+
+#[tokio::test]
+async fn disabled_member_is_skipped() {
+    let echo = start_echo().await;
+    let a = start_worker(Mode::Bridge, 204).await;
+    let b = start_worker(Mode::Bridge, 204).await;
+    let c = start_worker(Mode::Bridge, 204).await;
+    // B is disabled at the endpoint level, C at the member level. They lead
+    // the member order so a missing filter would select them first.
+    let mut disabled_endpoint = endpoint("ep_b", &b, vec![Capability::Tunnel]);
+    disabled_endpoint.enabled = false;
+    let mut pool_cfg = pool("pool_a", Strategy::RoundRobin, &["ep_b", "ep_c", "ep_a"]);
+    pool_cfg.members[1].enabled = false;
+    let cfg = config(
+        vec![
+            endpoint("ep_a", &a, vec![Capability::Tunnel]),
+            disabled_endpoint,
+            endpoint("ep_c", &c, vec![Capability::Tunnel]),
+        ],
+        vec![pool_cfg],
+        vec![binding(&["pool_a"], false)],
+    );
+    let proxy = start_proxy(&cfg).await;
+
+    let (mut tunnel, status) = connect(proxy, echo.addr).await;
+    assert_eq!(status, 200, "the enabled endpoint carries the tunnel");
+    exchange_ping(&mut tunnel).await;
+    assert_eq!(a.attempts(), 1, "the enabled endpoint was used");
+    assert_eq!(b.attempts(), 0, "a disabled endpoint is skipped");
+    assert_eq!(c.attempts(), 0, "a disabled member is skipped");
+}
+
+#[tokio::test]
 async fn round_robin_alternates_endpoints() {
     let echo = start_echo().await;
     let a = start_worker(Mode::Bridge, 204).await;

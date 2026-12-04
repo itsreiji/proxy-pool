@@ -14,3 +14,6 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+base64.workspace = true

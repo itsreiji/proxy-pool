@@ -4,6 +4,7 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
+    header,
     server::conn::http1,
     service::service_fn,
 };
@@ -11,7 +12,10 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
-use proxy_pool_core::config::ProxyConfig;
+use proxy_pool_core::{
+    auth::{constant_time_eq, parse_basic_auth, verify_password},
+    config::ProxyConfig,
+};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
@@ -114,6 +118,9 @@ impl ProxyServer {
 }
 
 async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
+    if let Err(challenge) = authorize(&state.cfg, &req) {
+        return challenge;
+    }
     if req.method() == Method::CONNECT {
         return crate::connect::handle_connect(req, state).await;
     }
@@ -124,6 +131,29 @@ async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody
         StatusCode::BAD_REQUEST,
         "absolute-form request required (configure this as an HTTP proxy)\n",
     )
+}
+
+fn authorize(cfg: &ProxyConfig, req: &Request<Incoming>) -> Result<(), Response<ProxyBody>> {
+    let Some(hash) = cfg.password_hash.as_deref() else {
+        return Ok(());
+    };
+    let authorized = req
+        .headers()
+        .get(header::PROXY_AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_basic_auth)
+        .is_some_and(|credentials| {
+            constant_time_eq(credentials.user.as_bytes(), cfg.username.as_bytes())
+                && matches!(verify_password(hash, &credentials.password), Ok(true))
+        });
+    if authorized {
+        return Ok(());
+    }
+    Err(Response::builder()
+        .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        .header(header::PROXY_AUTHENTICATE, "Basic realm=\"proxy-pool\"")
+        .body(full_body(Bytes::new()))
+        .expect("static response is valid"))
 }
 
 pub(crate) fn text_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> {

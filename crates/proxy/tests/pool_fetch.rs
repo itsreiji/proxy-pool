@@ -18,6 +18,7 @@ use proxy_pool_core::{
         ProxyConfig,
     },
     fetch::{FetchTarget, OriginPolicy},
+    health::HealthStatus,
     pool::Resolution,
     strategy::{SelectionKey, Strategy},
 };
@@ -685,17 +686,25 @@ async fn start_fetch_proxy_with(
             .expect("proxy serves until the test ends");
     });
     // The fake relay's certificate is not in the system trust store, so the
-    // immediate background probe would mark every endpoint dead. Let it
-    // settle, then start from healthy; tests that need a dead endpoint say so.
+    // immediate background probe would mark every endpoint dead. Wait for
+    // that probe to write its result instead of racing it, then start from
+    // healthy; tests that need a dead endpoint say so explicitly.
     let ids: Vec<String> = pools
         .registry
         .endpoints()
         .iter()
         .map(|endpoint| endpoint.id.clone())
         .collect();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    for id in ids {
-        pools.health.record_success(&id, Duration::ZERO);
+    for id in &ids {
+        let settled = timeout(WAIT, async {
+            while pools.health.status(id) == HealthStatus::Unknown {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(settled, "the background health probe settles for {id}");
+        pools.health.record_success(id, Duration::ZERO);
     }
     (addr, pools)
 }
@@ -1096,11 +1105,11 @@ async fn explicit_https_fetch_is_carried_by_one_approved_member() {
     let head = String::from_utf8(head).expect("ascii head");
     assert!(
         head.contains(&format!("x-relay-target: {origin}")),
-        "the approved origin is on the wire: {head}"
+        "the relay request carries the approved target origin"
     );
     assert!(
         head.contains(&format!("x-relay-path: {TARGET_PATH}")),
-        "the escaped path and query are on the wire: {head}"
+        "the relay request carries the escaped path and query"
     );
 }
 
@@ -1640,19 +1649,21 @@ async fn a_stalled_stream_deadline_releases_the_permit() {
     let (proxy, pools) = start_fetch_proxy(&cfg).await;
 
     // The stalled stream holds the only permit without its body ever ending.
+    // Measure from before admission so slow setup can only make the elapsed
+    // time larger, never smaller than the admission-anchored deadline.
+    let admitted = Instant::now();
     let mut stalled = open_absolute(proxy, "GET", &format!("{origin}/stall"), "", b"").await;
     let (status, _, _) = read_head(&mut stalled).await;
     assert_eq!(status, 200);
     assert_eq!(pools.stats("ep_fetch").expect("stats").in_flight(), 1);
 
-    let started = Instant::now();
     wait_until("the stalled deadline to release the permit", || {
         pools.stats("ep_fetch").expect("stats").in_flight() == 0
     })
     .await;
-    let elapsed = started.elapsed();
+    let elapsed = admitted.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(500),
+        elapsed >= Duration::from_millis(800),
         "the deadline is actually spent: {elapsed:?}"
     );
     assert!(
@@ -1713,30 +1724,20 @@ async fn permit_wait_is_bounded_by_the_connect_budget() {
 
 #[tokio::test]
 async fn setup_is_bounded_by_the_shared_connect_budget() {
-    let silent = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("silent relay binds");
-    let addr = silent.local_addr().expect("silent relay address");
-    tokio::spawn(async move {
-        let mut streams = Vec::new();
-        loop {
-            let Ok((stream, _)) = silent.accept().await else {
-                return;
-            };
-            // Hold the socket without ever speaking TLS.
-            streams.push(stream);
-        }
-    });
-    let origin = "https://api.example".to_string();
-    let mut endpoint = endpoint_at("ep_silent", addr, &origin);
+    let direct = start_sentinel().await;
+    let origin = format!("https://{}", direct.addr);
+    // TLS completes, but the relay never answers the request. Waiting for the
+    // response head is still setup and must honor the shared connect budget.
+    let relay = start_relay(|_, mut connection| async move {
+        connection.read_head().await;
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let mut endpoint = fetch_endpoint("ep_fetch", &relay, &origin);
     endpoint.timeout_ms = 5_000;
     let cfg = config(
         vec![endpoint],
-        vec![pool(
-            "pool_fetch",
-            Strategy::RoundRobin,
-            &[("ep_silent", 1)],
-        )],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
         vec![binding("http", &["pool_fetch"], false)],
     );
     let mut cfg = cfg;
@@ -1755,6 +1756,11 @@ async fn setup_is_bounded_by_the_shared_connect_budget() {
     assert!(
         elapsed < Duration::from_millis(2_500),
         "setup is bounded by the connect budget: {elapsed:?}"
+    );
+    assert_eq!(
+        direct.connections(),
+        0,
+        "the origin is never dialed directly"
     );
 }
 
@@ -1870,4 +1876,32 @@ async fn genuine_legacy_fallback_still_uses_the_forwarder() {
     assert_eq!(body, b"legacy", "the legacy forwarder carried the request");
     assert_eq!(relay.requests(), 0, "no fetch member is dialed");
     assert_eq!(direct.connections(), 1, "the origin is dialed directly");
+}
+
+#[tokio::test]
+async fn a_relay_generated_error_is_not_replayed() {
+    let direct = start_sentinel().await;
+    let origin = format!("https://{}", direct.addr);
+    let relay = start_relay(|_, mut connection| async move {
+        connection.read_head().await;
+        connection
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nx-relay-error: upstream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    })
+    .await;
+    let cfg = config(
+        vec![fetch_endpoint("ep_fetch", &relay, &origin)],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let (proxy, _) = start_fetch_proxy(&cfg).await;
+
+    let (status, body) = send_absolute(proxy, "GET", &format!("{origin}/"), "", b"").await;
+
+    assert_eq!(status, 502);
+    assert_eq!(body, b"bad gateway\n");
+    assert_eq!(relay.requests(), 1, "a relay fault is never replayed");
+    assert_eq!(direct.connections(), 0);
 }

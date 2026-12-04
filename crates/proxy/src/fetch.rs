@@ -462,4 +462,30 @@ mod tests {
             "a smaller later timeout does not move the absolute deadline either"
         );
     }
+
+    #[test]
+    fn an_unrepresentable_admission_deadline_fails_closed() {
+        // Find the largest whole-second offset this platform's `Instant` can
+        // represent; one more second then cannot be added, so the deadline
+        // must fail closed instead of wrapping.
+        let now = Instant::now();
+        let (mut low, mut high) = (0u64, u64::MAX);
+        while low < high {
+            let mid = low + (high - low) / 2 + 1;
+            if now.checked_add(Duration::from_secs(mid)).is_some() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let Some(near_max) = now.checked_add(Duration::from_secs(low)) else {
+            return;
+        };
+        if near_max.checked_add(Duration::from_millis(1_000)).is_some() {
+            // This platform's `Instant` range exceeds any u64-millisecond
+            // duration, so the overflow branch is unreachable here.
+            return;
+        }
+        assert!(anchor_deadline(near_max, None, &endpoint(1_000)).is_none());
+    }
 }

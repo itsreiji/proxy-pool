@@ -30,6 +30,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
     if let Some(bind) = args.bind {
         config.proxy.bind = bind;
     }
+    config.validate()?;
 
     let server = ProxyServer::bind(config.proxy.clone())?;
     tracing::info!("proxy listening on {} (http)", server.local_addr());

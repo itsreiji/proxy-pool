@@ -112,3 +112,27 @@ fn run_without_config_fails_clearly() {
         "stderr does not point at `proxy-pool init`: {stderr}"
     );
 }
+
+#[test]
+fn run_rejects_public_bind_override_without_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "schema = 1\n\n[proxy]\nbind = \"127.0.0.1:0\"\n").unwrap();
+
+    let output = proxy_pool()
+        .args(["run", "--config"])
+        .arg(&path)
+        .args(["--bind", "0.0.0.0:0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not loopback") || stderr.contains("invalid config"),
+        "stderr does not report the invalid bind: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("proxy listening"),
+        "the proxy started despite the unauthenticated public bind"
+    );
+}

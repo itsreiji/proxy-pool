@@ -42,11 +42,12 @@ timeout_ms = 10000
 ```
 
 `url` accepts `http`, `https`, `ws` and `wss`; `http` is normalized to `ws`
-and `https` to `wss`, and `/tunnel` is appended when the path is empty. It must
-not embed credentials, a query or a fragment. `timeout_ms` (default 10000,
-minimum 1000) bounds the WebSocket connect and the handshake; `CONNECT` setup
-uses the smaller of it and `connect_timeout_ms`. `proxy-pool check` prints
-`relay: <host>:<port> (tunnel)` or `relay: disabled`, never the credentials.
+and `https` to `wss`, and `/tunnel` is appended when the path is empty or `/`.
+It must not embed credentials, a query or a fragment. `timeout_ms` (default
+10000, minimum 1000) bounds the WebSocket connect and the handshake; `CONNECT`
+setup uses the smaller of it and `connect_timeout_ms`. `proxy-pool check`
+prints `relay: <host>:<port> (tunnel)`, `relay: <host> (tunnel)` when the
+scheme has no known default port, or `relay: disabled`; never the credentials.
 
 ## Protocol
 

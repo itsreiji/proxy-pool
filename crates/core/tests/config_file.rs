@@ -29,7 +29,9 @@ fn invalid_toml_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "schema = [").unwrap();
-    assert!(matches!(Config::load(&path), Err(Error::Toml(_))));
+    // Parse errors are sanitized: they carry only a line and column, never
+    // the source text.
+    assert!(matches!(Config::load(&path), Err(Error::Invalid(_))));
 }
 
 #[test]

@@ -572,7 +572,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = fs::read_to_string(path)?;
         warn_if_permissive(path);
-        let cfg: Self = toml::from_str(&text)?;
+        let cfg: Self = toml::from_str(&text).map_err(|err| sanitized_toml_error(&err, &text))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -600,6 +600,32 @@ impl Config {
 pub fn config_path_from(xdg: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     xdg.map(|d| d.join("proxy-pool/config.toml"))
         .or_else(|| home.map(|h| h.join(".config/proxy-pool/config.toml")))
+}
+
+/// Turns a TOML parse error into a message with only its position.
+///
+/// `toml::de::Error`'s own Display quotes the offending source line, which may
+/// contain a credential. The span and the input are used to compute the line
+/// and column instead, and the source content is never echoed.
+fn sanitized_toml_error(err: &toml::de::Error, text: &str) -> Error {
+    let Some(span) = err.span() else {
+        return Error::Invalid("TOML parse error".into());
+    };
+    let offset = span.start.min(text.len());
+    // get() never panics on a non-boundary offset; an empty prefix then
+    // reports the start of the file.
+    let before = text.get(..offset).unwrap_or("");
+    let mut line = 1;
+    let mut column = 1;
+    for ch in before.chars() {
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    Error::Invalid(format!("TOML parse error at line {line}, column {column}"))
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -973,6 +999,40 @@ token = "relay-token"
     }
 
     #[test]
+    fn toml_parse_errors_do_not_echo_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let secret = "dummy-secret-value";
+        // The bare token value is invalid TOML; the raw error would quote the
+        // line, so this asserts the sanitized error does not.
+        let text = format!(
+            r#"
+schema = 1
+
+[[endpoints]]
+id = "ep_0123456789abcdef"
+name = "primary"
+endpoint = "https://relay.example"
+capabilities = ["tunnel"]
+auth = {{ type = "token", token = {secret} }}
+"#
+        );
+        fs::write(&path, text).unwrap();
+
+        let err = Config::load(&path).expect_err("malformed TOML must fail");
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+        let message = err.to_string();
+        assert!(
+            !message.contains(secret),
+            "the secret must not be printed: {message}"
+        );
+        assert!(
+            message.contains("line 9") && message.contains("column"),
+            "the position is reported: {message}"
+        );
+    }
+
+    #[test]
     fn full_pool_config_roundtrips() {
         let cfg = pool_config();
         assert!(cfg.validate().is_ok());
@@ -1011,7 +1071,14 @@ token = "relay-token"
     fn endpoint_id_must_start_with_ep() {
         let mut cfg = pool_config();
         cfg.endpoints[0].id = "pool_0123456789abcdef".into();
-        assert_invalid(&cfg);
+        // Keep the member reference pointing at the same id, so only the
+        // prefix rule can reject this config.
+        cfg.pools[0].members[0].endpoint = "pool_0123456789abcdef".into();
+        let message = assert_invalid(&cfg);
+        assert!(
+            message.contains("id must start with 'ep_'"),
+            "expected the prefix error, got: {message}"
+        );
     }
 
     #[test]

@@ -238,9 +238,9 @@ async fn partial_reads_return_frame_remainder() {
 
 #[tokio::test]
 async fn wss_connects_with_tls_compiled_in() {
-    // Pin the crypto provider explicitly: with exactly one provider feature
-    // enabled this is a no-op, but it fails loudly if a second one is ever
-    // pulled in (rustls would otherwise panic while choosing).
+    // Pin the crypto provider explicitly so a TLS handshake can start. This
+    // install suppresses rustls's ambiguity panic; provider uniqueness comes
+    // from the manifest (ring only), verified by cargo tree, not by this test.
     #[allow(deprecated)] // ring is the only provider feature in this workspace
     rustls::crypto::ring::default_provider()
         .install_default()

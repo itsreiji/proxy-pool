@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/proxy", "crates/cli"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/itsreiji/proxy-pool"
+
+[workspace.dependencies]
+proxy-pool-core = { path = "crates/core" }
+proxy-pool-proxy = { path = "crates/proxy" }
+tokio = { version = "1.54", features = ["full"] }
+hyper = { version = "1.13", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1"] }
+http-body-util = "0.1.5"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2"
+clap = { version = "4.6", features = ["derive"] }
+argon2 = "0.6"
+base64 = "0.23"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.10"
+tempfile = "3.27"
+
+[profile.release]
+lto = "thin"
+strip = true

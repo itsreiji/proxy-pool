@@ -1,0 +1,20 @@
+[package]
+name = "proxy-pool-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "proxy-pool"
+path = "src/main.rs"
+
+[dependencies]
+proxy-pool-core.workspace = true
+proxy-pool-proxy.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true

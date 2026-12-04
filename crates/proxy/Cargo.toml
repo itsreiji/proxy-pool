@@ -1,0 +1,16 @@
+[package]
+name = "proxy-pool-proxy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+proxy-pool-core.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

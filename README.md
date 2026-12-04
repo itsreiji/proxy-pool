@@ -7,5 +7,8 @@ Vercel relays, and ships a web UI on Linux.
 The design is derived from magpie's proxy-pools subsystem. This repository is
 independent: magpie is a reference, not a dependency.
 
-- Plan: [docs/PLAN.md](docs/PLAN.md)
+- Spec: [docs/PLAN.md](docs/PLAN.md)
+- UI design direction: [DESIGN.md](DESIGN.md)
+- Plans: [docs/superpowers/plans/](docs/superpowers/plans/)
+  - [Foundation (M1)](docs/superpowers/plans/2026-12-04-foundation.md)
 - License: MIT OR Apache-2.0

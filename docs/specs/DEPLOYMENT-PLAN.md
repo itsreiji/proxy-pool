@@ -1,0 +1,130 @@
+# Deployment plan
+
+Scope: how proxy-pool is built and deployed today (M1, M2) and what release packaging will add (M7). No release has been cut yet. Items marked Planned are not in the repo yet.
+
+## Artifacts
+
+- `proxy-pool`: the single Rust binary, built from `proxy-pool-cli` (`crates/cli`).
+- `proxy-pool-cloudflare-tunnel`: the Worker in `workers/cloudflare-tunnel/`, deployed separately with wrangler.
+- Web UI bundle: Planned (M5), embedded in the binary so a release stays one file.
+- Vercel relay: Planned (M4).
+
+## Build
+
+Requirements: Rust 1.85 or newer (workspace `rust-version`), edition 2024, and a Linux host for the Linux targets. The Worker needs Node 22 and `wrangler`; its tests need no npm install. The Dioxus CLI (`dx`) is needed only for the UI, Planned (M5).
+
+```sh
+cargo build --release
+./target/release/proxy-pool --version
+```
+
+The release profile is set in the workspace `Cargo.toml`: `lto = "thin"`, `strip = true`. The workspace produces one binary today.
+
+## Packaging targets (M7, Planned)
+
+- Linux binaries for x86_64 and aarch64. `docs/PLAN.md` says static, which points at the `-musl` targets, but the exact target triples and linking strategy are still an open decision.
+- SHA-256 checksums published next to each archive.
+- `cargo install --path crates/cli` for people who build locally.
+- A systemd unit example shipped in the repo and in the docs.
+- No container image, deb/rpm or Homebrew formula is planned in `docs/PLAN.md`; adding one is a new decision.
+
+## Worker deployment
+
+Grounded in `docs/relay.md` and `workers/cloudflare-tunnel/README.md`.
+
+```sh
+cd workers/cloudflare-tunnel
+npx wrangler deploy
+npx wrangler secret put MAGPIE_RELAY_TOKEN   # or the two Basic secrets
+```
+
+`wrangler.toml` holds the Worker name, entry point and compatibility date. Secrets are set with wrangler, never committed. Configure exactly one auth form: `MAGPIE_RELAY_TOKEN`, or `MAGPIE_RELAY_USER` + `MAGPIE_RELAY_PASSWORD`. With no credential binding the Worker refuses everything with 403; it is never an open relay. Redeploying the script does not change secrets.
+
+## Vercel deployment (M4, Planned)
+
+Planned per `docs/PLAN.md` sections 2.4 and 6.5: access token and project name, token never stored, an existing project reused, the relay env var upserted, SSO protection disabled. Vercel endpoints are fetch-only because serverless functions cannot do WebSocket or raw TCP.
+
+## Configuration provisioning
+
+```sh
+proxy-pool init                 # writes $XDG_CONFIG_HOME/proxy-pool/config.toml or ~/.config/proxy-pool/config.toml
+proxy-pool init --config /etc/proxy-pool/config.toml
+proxy-pool check --config /etc/proxy-pool/config.toml
+```
+
+`init` prints the web and proxy credentials once, in cleartext, and stores only password hashes. The file is written atomically (temp file plus rename) with mode 0600, and the parent directory is created 0700. `--force` overwrites an existing file, which regenerates credentials and drops any relay or pool settings in the old file, so back it up first.
+
+For a relay, edit the config (or use the UI, Planned M5):
+
+```toml
+[relay]
+enabled = true
+url = "https://<worker>.workers.dev"
+token = "..."          # or username/password
+timeout_ms = 10000
+```
+
+Then `proxy-pool check` must print `relay: <host>:443 (tunnel)`. The token is never printed.
+
+## systemd unit (M7, Planned)
+
+`docs/PLAN.md` section 10 calls for a unit example. A planned shape, not shipped today:
+
+```ini
+[Unit]
+Description=proxy-pool
+After=network-online.target
+
+[Service]
+User=proxy-pool
+ExecStart=/usr/local/bin/proxy-pool run --config /etc/proxy-pool/config.toml
+Environment=RUST_LOG=info
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The service needs read access to the config and, once the HTTPS listener exists (M6), to the TLS cert and key. `Restart=on-failure` does not cover a clean Ctrl-C stop.
+
+## Versioning
+
+All workspace crates are version 0.1.0. The binary prints its version through clap (`proxy-pool --version`). The project is pre-1.0: minor bumps may change config or CLI behavior, and the config carries an explicit `schema` number. Release tags are the planned version marker; no release has been cut yet.
+
+## Config schema and migrations
+
+`schema = 1` is the only accepted schema today (`Config::validate` rejects anything else with `UnsupportedSchema { found, expected }`). M1 configs without `[relay]` still load because serde defaults apply. Migrations are Planned: `docs/PLAN.md` section 4.3 says the config is schema-versioned with migrations, but no migration code exists yet. Until then an older binary refuses a newer config rather than misreading it.
+
+## Upgrade procedure
+
+1. Read the release notes for schema or CLI changes.
+2. Back up the config (0600) and the current binary.
+3. Stop the service (Ctrl-C in the foreground, or `systemctl stop` once the unit exists).
+4. Replace the binary.
+5. Run `proxy-pool check --config <path>`.
+6. Start it and watch the log for `proxy listening on ...`.
+7. Send one test request through the proxy.
+
+## Rollback procedure
+
+Keep the previous binary and a copy of the config that matches it.
+
+1. Stop the service.
+2. Restore the previous binary.
+3. Restore the previous config if the schema changed.
+4. Start and run `proxy-pool check`.
+
+A newer config may not load in an older binary; that is why the config backup is part of the rollback pair.
+
+## Environment variables
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `RUST_LOG` | proxy-pool | tracing filter, default `info`; `debug` shows CONNECT lines |
+| `XDG_CONFIG_HOME` | proxy-pool | config directory override |
+| `HOME` | proxy-pool | fallback config directory |
+| `MAGPIE_RELAY_TOKEN` | Worker | shared token secret |
+| `MAGPIE_RELAY_USER`, `MAGPIE_RELAY_PASSWORD` | Worker | Basic credentials secret |
+
+No other environment variables are read today. Proxy and web credentials live in the config file, not the environment.

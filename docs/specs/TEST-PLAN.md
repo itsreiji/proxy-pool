@@ -1,0 +1,113 @@
+# Test plan
+
+Scope: how proxy-pool is tested today (M1, M2) and what each later milestone adds. The project spec is `docs/PLAN.md` section 11; this file turns it into a plan a contributor or operator can run.
+
+## Strategy and levels
+
+- Unit tests live beside the code (`#[cfg(test)]` modules) and cover pure logic: config validation, password hashing and parsing, authority parsing.
+- Integration tests live in `crates/*/tests/` and drive real sockets on loopback ephemeral ports: proxy listeners, fake upstreams, a fake Worker.
+- End-to-end with a real client: `curl` through the proxy in absolute-form and forced CONNECT, skipped when curl is absent.
+- Worker harness: Node's built-in test runner against the real Worker module, with the Workers runtime faked by a loader hook.
+- Manual verification: a real magpie binary and a real provider, recorded in `docs/verification.md`.
+
+Tests assert behavior and bounded timeouts, never throughput or benchmark numbers.
+
+## What exists today
+
+The workspace has four members: `proxy-pool-core`, `proxy-pool-proxy`, `proxy-pool-transport` and `proxy-pool-cli` (`Cargo.toml`). The pool engine, fetch relay and web UI are Planned (M3-M5), so no suite covers them.
+
+### core
+
+`crates/core/src/config.rs` unit tests cover: the default config validates; a non-loopback proxy bind needs a password; the HTTPS listener needs cert and key; at least one listener must be enabled; an unknown schema is rejected; TOML roundtrip; relay defaults, URL validation (scheme, host, embedded credentials, query, fragment), timeout floor, username/password pairing, M1 configs without `[relay]`; relay `Debug` redaction; 0600 on a preexisting temp file.
+
+`crates/core/src/auth.rs` unit tests cover password hashing then verification, malformed hashes, Basic parsing (a password may contain a colon, bad headers are rejected), and constant-time comparison including length edge cases.
+
+`crates/core/tests/config_file.rs` covers save/load roundtrip, 0600 on save, invalid TOML, a missing file, and XDG versus HOME path resolution.
+
+### proxy
+
+`crates/proxy/src/connect.rs` unit tests cover CONNECT authority parsing: IPv6 brackets, port range, malformed input.
+
+`crates/proxy/tests/auth.rs`: 407 with the `proxy-pool` challenge for missing or wrong credentials on CONNECT and absolute-form; a correct password tunnels; a password containing a colon works.
+
+`crates/proxy/tests/connect.rs`: CONNECT tunnels bytes both ways; a refused upstream is 502; a malformed authority is 400; IPv6 literal targets (skipped if `::1` is unavailable); client disconnect closes the upstream; shutdown closes an active tunnel and drains.
+
+`crates/proxy/tests/forward.rs`: absolute-form GET and POST body; unreachable upstream is 502; origin-form is 400 with the documented message; keep-alive reuses a connection; a silent upstream is 504 after the connect timeout; hop-by-hop and proxy headers are stripped.
+
+`crates/proxy/tests/real_client.rs`: curl in absolute-form and forced CONNECT, plus wrong-password rejection in both modes (skipped when curl is absent; the password is redacted from failure messages).
+
+`crates/proxy/tests/relay_connect.rs`: CONNECT through a fake Worker echoes; a Worker refusal is 502; relay disabled falls back to direct TCP.
+
+### transport
+
+`crates/transport/tests/ws_tunnel.rs` (with `tests/common/mod.rs`, a fake Worker): URL normalization and rejection; open and echo with handshake fields (`version`, `host`, `port`, hex nonce); wrong token; Basic auth; version mismatch message; target rejected; handshake timeout; 2 MiB streaming; partial reads return the frame remainder; wss TLS is compiled in; ping is answered with pong; text after the handshake is ignored; shutdown sends close.
+
+### cli
+
+`crates/cli/tests/cli.rs`: `init` writes 0600 and refuses overwrite without `--force`; init prints exactly four lines and credentials only by shape; `check` accepts a generated config; `check` prints only the relay host, never the token; `check` rejects broken TOML with exit 1; `run` without a config points at `init`; `run --bind 0.0.0.0` without credentials is refused.
+
+### Worker
+
+`workers/cloudflare-tunnel/test/worker.test.mjs` runs with `npm test` (Node 22, no npm install): no credentials configured is 403; missing auth is 401; token wrong/right; Basic wrong (407) and right; version mismatch; oversized handshake; private and metadata targets rejected without connecting; `isPublicTarget` for IPv4, IPv6, CGNAT, ULA, mapped and NAT64 forms; non-canonical numeric IPv4; happy-path echo; 1 MiB streaming in order.
+
+The harness fakes the runtime and backs `connect()` with `node:net`; `echo.test` resolves only in the shim, and the Worker has no bypass flag.
+
+## Planned tests by milestone
+
+- M3 (pool core): strategy selection for every strategy, sticky/session windows, bounded attempts, health status transitions and backoff, failover on pre-egress failure, no replay after an ambiguous failure, concurrency caps, whole-request timeout, binding priority and fail-closed behavior.
+- M4 (fetch relay and Vercel): fetch request shaping (`x-relay-target`, path, header stripping), redirects not followed, SSRF refusal, Vercel fetch-only capability gating, CONNECT with no tunnel endpoint fails explicitly.
+- M5 (UI): server functions and API via `tower::ServiceExt`, JWT login and rate limit, `dx build` in CI, browser smoke test of the bundle.
+- M6 (SOCKS5, HTTPS, traffic): SOCKS5 CONNECT and RFC 1929 auth, HTTPS listener with a test cert, traffic counters, log redaction and export.
+- M7 (packaging): the release binary runs `--version`, `init` and `check` from a clean directory; the systemd unit starts and stops.
+
+## Fuzz targets (Planned)
+
+`docs/PLAN.md` section 11 names two targets: the WS frame decoder and the handshake parser. Both are Planned; no fuzz target exists in the repo today. When added they should run with `cargo fuzz`, keep a seed corpus from the transport tests, and treat panics, hangs and unbounded allocation as failures. Fuzzing is not a CI gate.
+
+## CI gates
+
+`.github/workflows/ci.yml` runs on every push and pull request on ubuntu-latest with the stable toolchain: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. The Worker harness is not in CI today. `cargo audit` is listed as optional in `docs/PLAN.md` and is not wired up.
+
+A change is mergeable only when all three Rust gates pass locally as well (AGENTS.md).
+
+## Running suites locally
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                                  # all Rust suites
+cargo test -p proxy-pool-proxy               # one crate
+cargo test -p proxy-pool-proxy --test auth   # one integration binary
+cd workers/cloudflare-tunnel && npm test     # Worker harness (Node 22)
+```
+
+Manual checks that need a real client or provider are in `docs/verification.md`; each run gets a row with date, version, result and notes.
+
+## Flakiness policy
+
+Timing-sensitive suites are `forward.rs` (504 after a 1s connect timeout), `connect.rs` (shutdown drain with 2s and 5s bounds), `relay_connect.rs` and `ws_tunnel.rs` (10s waits). Rules:
+
+- Every wait has an upper bound; a failure prints the elapsed time where possible.
+- Tests bind port 0 and never share a fixed port.
+- No fixed sleeps to "wait for" a server; readiness comes from the bind or a channel.
+- A failure is rerun at least three times before it is called flaky; a flaky test is fixed or quarantined with an issue, never ignored.
+- Environment skips (no curl, no IPv6 loopback) print their reason and do not pass silently.
+- CI runs the full suite; a repeatable failure is a real bug.
+
+## Secrets in tests
+
+- Tests use fixed placeholder credentials only; no real token, password or relay secret is committed.
+- Failure messages redact passwords (the curl test replaces the credential before printing stderr).
+- The config redaction tests assert that secrets never appear in `Debug` output.
+- The Worker harness uses fake env bindings; real Worker secrets are set with `wrangler secret put` and never written to `wrangler.toml` or test files.
+- If a test must assert a credential, it asserts its shape, not its value.
+
+## Exit criteria per milestone
+
+- Every milestone: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` green; the Worker harness green when the Worker changed; docs updated.
+- M1 and M2 are met: config, auth, HTTP proxy, relay tunnel and the Worker have the suites above.
+- M3: all strategies, health and failover covered, including the no-replay rule.
+- M4: fetch relay and Vercel capability gating covered.
+- M5: UI API tests, `dx build` and a browser smoke test pass.
+- M6: SOCKS5, HTTPS and traffic detail covered.
+- M7: the packaged binary and systemd unit pass a clean-machine run; `docs/verification.md` rows are filled for real magpie and real Worker runs.

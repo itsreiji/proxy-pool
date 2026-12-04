@@ -117,10 +117,12 @@ mod tests {
     use super::spawn_health_monitor;
 
     const WAIT: Duration = Duration::from_secs(10);
+    const INTERVAL: Duration = Duration::from_secs(1);
+    const SLACK: Duration = Duration::from_millis(100);
 
-    /// Answers the first probe with 204 and every later one with 500, recording
-    /// the arrival time of each request.
-    async fn health_server() -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
+    /// Serves probes forever, recording each arrival. The first probe gets 204
+    /// and later ones 500, unless `always_healthy`.
+    async fn health_server(always_healthy: bool) -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("server binds");
@@ -152,7 +154,8 @@ mod tests {
                         }
                     }
                     seen.lock().unwrap().push(Instant::now());
-                    let response: &[u8] = if probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let healthy = always_healthy || probes.fetch_add(1, Ordering::SeqCst) == 0;
+                    let response: &[u8] = if healthy {
                         b"HTTP/1.1 204 No Content\r\n\r\n"
                     } else {
                         b"HTTP/1.1 500 Internal Server Error\r\n\r\n"
@@ -165,10 +168,10 @@ mod tests {
         (addr, arrivals)
     }
 
-    fn endpoint(addr: SocketAddr) -> EndpointConfig {
+    fn endpoint(id: &str, addr: SocketAddr) -> EndpointConfig {
         EndpointConfig {
-            id: "ep_health".into(),
-            name: "health".into(),
+            id: id.into(),
+            name: id.into(),
             endpoint: format!("http://{addr}"),
             capabilities: vec![Capability::Tunnel],
             auth: EndpointAuth::Token {
@@ -180,48 +183,84 @@ mod tests {
         }
     }
 
-    async fn wait_for(health: &HealthState, wanted: HealthStatus) {
+    async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         timeout(WAIT, async {
-            while health.status("ep_health") != wanted {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("health never became {wanted:?}"));
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    fn times(arrivals: &Mutex<Vec<Instant>>) -> Vec<Instant> {
+        arrivals.lock().unwrap().clone()
     }
 
     #[tokio::test]
-    async fn probes_immediately_backs_off_and_stops_on_shutdown() {
-        let (addr, arrivals) = health_server().await;
-        let endpoint = endpoint(addr);
-        let original = endpoint.clone();
+    async fn probes_each_endpoint_immediately_with_interval_and_backoff() {
+        let (addr_a, arrivals_a) = health_server(false).await;
+        let (addr_b, arrivals_b) = health_server(true).await;
+        let original = vec![endpoint("ep_a", addr_a), endpoint("ep_b", addr_b)];
         let registry = Arc::new(Registry::from_config(&Config {
-            endpoints: vec![endpoint],
+            endpoints: original.clone(),
             ..Config::default()
         }));
         let health = Arc::new(HealthState::new(registry.endpoints()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let started = Instant::now();
 
         let monitor = spawn_health_monitor(Arc::clone(&registry), Arc::clone(&health), shutdown_rx);
 
-        wait_for(&health, HealthStatus::Healthy).await;
+        // One probe loop per endpoint: both endpoints are probed independently.
+        wait_until("both endpoints to be probed", || {
+            !times(&arrivals_a).is_empty() && !times(&arrivals_b).is_empty()
+        })
+        .await;
+
+        // The first probe is immediate, not after one interval.
+        for (label, arrivals) in [("a", &arrivals_a), ("b", &arrivals_b)] {
+            let first = times(arrivals)[0].duration_since(started);
+            assert!(
+                first < INTERVAL,
+                "endpoint {label} is probed immediately: {first:?}"
+            );
+        }
+
+        wait_until("both endpoints healthy", || {
+            health.status("ep_a") == HealthStatus::Healthy
+                && health.status("ep_b") == HealthStatus::Healthy
+        })
+        .await;
         assert!(
             health
-                .snapshot("ep_health")
+                .snapshot("ep_a")
                 .expect("configured endpoint")
                 .latency_ms
                 .is_some(),
             "a success records the measured latency"
         );
 
-        wait_for(&health, HealthStatus::Dead).await;
-
-        let times = arrivals.lock().unwrap().clone();
-        assert!(times.len() >= 2, "two probes ran: {times:?}");
-        let gap = times[1].duration_since(times[0]);
+        // The second probe fails and marks A dead.
+        wait_until("endpoint a to be dead", || {
+            health.status("ep_a") == HealthStatus::Dead
+        })
+        .await;
+        let probe_times = times(&arrivals_a);
+        assert!(probe_times.len() >= 2, "two probes ran: {probe_times:?}");
+        let interval_gap = probe_times[1].duration_since(probe_times[0]);
         assert!(
-            gap >= Duration::from_millis(900),
-            "the health interval is respected: {gap:?}"
+            interval_gap >= INTERVAL - SLACK,
+            "a healthy endpoint waits the base interval: {interval_gap:?}"
+        );
+
+        // After a failure the next wait doubles, not the base interval.
+        wait_until("the backed-off probe", || times(&arrivals_a).len() >= 3).await;
+        let probe_times = times(&arrivals_a);
+        let backoff_gap = probe_times[2].duration_since(probe_times[1]);
+        assert!(
+            backoff_gap >= INTERVAL * 2 - SLACK,
+            "a failure doubles the delay: {backoff_gap:?}"
         );
 
         shutdown_tx.send(true).expect("the monitor still listens");
@@ -231,8 +270,8 @@ mod tests {
             .expect("the monitor task joins");
 
         assert_eq!(
-            registry.endpoints()[0],
-            original,
+            registry.endpoints(),
+            original.as_slice(),
             "health never changes the endpoint config"
         );
     }

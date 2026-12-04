@@ -179,12 +179,21 @@ fn parse_status(head: &[u8]) -> Result<u16, Error> {
         .map_err(|_| Error::Handshake("health status line is not UTF-8".into()))?;
     let mut parts = line.split_whitespace();
     let version = parts.next().unwrap_or_default();
-    if !version.starts_with("HTTP/1.") {
+    // Exactly HTTP/1.<digit>: "HTTP/1.1x" or "HTTP/2" are not accepted.
+    let valid_version = version.len() == 8
+        && version.starts_with("HTTP/1.")
+        && version.as_bytes()[7].is_ascii_digit();
+    if !valid_version {
         return Err(Error::Handshake("health response is not HTTP/1.x".into()));
     }
     let code = parts
         .next()
         .ok_or_else(|| Error::Handshake("health response has no status code".into()))?;
+    if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::Handshake(
+            "health response status code is invalid".into(),
+        ));
+    }
     code.parse::<u16>()
         .map_err(|_| Error::Handshake("health response status code is invalid".into()))
 }
@@ -325,6 +334,38 @@ mod tests {
             .await
             .expect("a 500 is still an HTTP answer");
         assert_eq!(status, 500);
+    }
+
+    #[tokio::test]
+    async fn a_url_ending_in_health_is_probed_once() {
+        let server = serve_once(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()).await;
+        let addr = server.addr;
+        let status = probe_health(&format!("http://{addr}/health"), &token(), WAIT)
+            .await
+            .expect("probe succeeds");
+        assert_eq!(status, 204);
+
+        let request = captured(server).await;
+        assert!(
+            request.starts_with("HEAD /health HTTP/1.1\r\n"),
+            "the path is not appended twice: {request}"
+        );
+        assert!(
+            !request.contains("/health/health"),
+            "the path is not appended twice: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_status_line_is_an_error() {
+        for line in ["HTTP/1.1x 20 OK", "HTTP/1.1 20 OK", "HTTP/2 204 No Content"] {
+            let server = serve_once(format!("{line}\r\n\r\n").into_bytes()).await;
+            let result = probe_health(&format!("http://{}", server.addr), &token(), WAIT).await;
+            assert!(
+                matches!(result, Err(Error::Handshake(_))),
+                "{line}: unexpected result: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,8 @@
+{
+  "name": "proxy-pool-cloudflare-tunnel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./test/register.mjs --test test/*.test.mjs"
+  }
+}

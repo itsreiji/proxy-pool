@@ -190,6 +190,9 @@ mod tests {
     #[derive(Deserialize)]
     struct Case {
         id: String,
+        /// Omitted for syntax-negative fixtures; independent of authorization.
+        #[serde(default)]
+        parses: bool,
         targets: Vec<String>,
         paths: Vec<String>,
         url: Option<String>,
@@ -213,8 +216,9 @@ mod tests {
             let targets: Vec<_> = case.targets.iter().map(String::as_str).collect();
             let paths: Vec<_> = case.paths.iter().map(String::as_str).collect();
             let result = FetchTarget::from_wire(&targets, &paths);
+            assert_eq!(result.is_ok(), case.parses, "parsing: {}", case.id);
             let accepted = result.as_ref().is_ok_and(|target| policy.allows(target));
-            assert_eq!(accepted, case.url.is_some(), "case {}", case.id);
+            assert_eq!(accepted, case.url.is_some(), "authorization: {}", case.id);
             if let Some(expected) = case.url {
                 let target = result.unwrap();
                 assert!(target.url() == expected, "URL preservation: {}", case.id);
@@ -241,14 +245,32 @@ mod tests {
     }
 
     #[test]
-    fn wire_header_bounds_are_enforced_before_parsing() {
+    fn wire_header_bounds_match_fixture_and_enforce_exact_boundaries() {
         let contract = contract();
+        assert_eq!(contract.origin_max_bytes, MAX_ORIGIN_BYTES);
+        assert_eq!(contract.path_max_bytes, MAX_PATH_BYTES);
         let path = format!("/{}", "a".repeat(contract.path_max_bytes - 1));
+        assert_eq!(path.len(), MAX_PATH_BYTES);
         assert!(FetchTarget::from_wire(&["https://api.example"], &[&path]).is_ok());
         assert!(FetchTarget::from_wire(&["https://api.example"], &[&(path + "a")]).is_err());
-        let origin = format!("https://{}.example", "a".repeat(contract.origin_max_bytes));
-        assert!(FetchTarget::from_wire(&[&origin], &["/"]).is_err());
-        assert!(OriginPolicy::new(&[origin]).is_err());
+
+        // These are canonical URL-parser inputs, not resolvable DNS names.
+        // Check parser acceptance at both lengths so the rejection isolates
+        // our wire limit rather than an unrelated URL syntax error.
+        let origin = format!("https://{}example", "a.".repeat(1016));
+        assert_eq!(origin.len(), MAX_ORIGIN_BYTES - 1);
+        let origin = format!("{origin}a");
+        for (input, expected_len, accepted) in [
+            (origin.clone(), MAX_ORIGIN_BYTES, true),
+            (format!("{origin}a"), MAX_ORIGIN_BYTES + 1, false),
+        ] {
+            assert_eq!(input.len(), expected_len);
+            let parsed = url::Url::parse(&input).expect("boundary input must parse as a URL");
+            assert!(parsed.origin().ascii_serialization() == input);
+            assert!(parsed.as_str() == format!("{input}/"));
+            assert_eq!(FetchTarget::from_wire(&[&input], &["/"]).is_ok(), accepted);
+            assert_eq!(OriginPolicy::new(&[input]).is_ok(), accepted);
+        }
     }
 
     #[test]

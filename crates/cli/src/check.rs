@@ -26,7 +26,9 @@ pub fn run(args: Args) -> Result<(), Error> {
     if config.proxy.socks5 {
         println!("socks5 {}", config.proxy.bind);
     }
-    println!("pool endpoints: 0");
+    println!("pool endpoints: {}", config.endpoints.len());
+    println!("pools: {}", config.pools.len());
+    println!("bindings: {}", config.bindings.len());
     println!("proxy bind: {}", config.proxy.bind);
     println!("web bind: {}", config.web.bind);
     if config.relay.enabled {

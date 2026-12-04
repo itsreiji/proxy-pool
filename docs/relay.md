@@ -51,9 +51,9 @@ scheme has no known default port, or `relay: disabled`; never the credentials.
 
 ## Protocol
 
-Only `GET /tunnel` with `Upgrade: websocket` is accepted; other requests get
-404, 405 or 426. Auth failures happen before the upgrade: 401 with
-`x-relay-auth: required`, or 407 with
+Only `GET /tunnel` with `Upgrade: websocket` is accepted (plus the health
+route below); other requests get 404, 405 or 426. Auth failures happen before
+the upgrade: 401 with `x-relay-auth: required`, or 407 with
 `Proxy-Authenticate: Basic realm="proxy-pool"` when Basic was attempted.
 
 The first client frame is BINARY JSON, at most 4096 bytes and within 5 s:
@@ -84,6 +84,21 @@ or
 After `ok`, BINARY frames carry raw tunnel bytes in both directions and TEXT
 frames are reserved for control; a close closes the target socket and both
 directions. Reads return partial frame payloads: no whole-tunnel buffering.
+
+## Health route
+
+`HEAD /health` is the probe the pool health monitor sends (see
+`docs/pools.md`). It goes through the same `authorize` as `/tunnel` and never
+opens a target socket; it only proves the Worker is reachable and the
+credential works.
+
+- `204` with an empty body when the credential is accepted.
+- `401` with `x-relay-auth: required` for a missing or wrong token.
+- `407` with `Proxy-Authenticate: Basic realm="proxy-pool"` for a wrong Basic
+  credential.
+- `403` when the Worker has no credential configured.
+
+Any other method on `/health` is `405`.
 
 ## Residual risk: DNS rebinding
 

@@ -145,6 +145,59 @@ fn check_prints_only_the_relay_host() {
 }
 
 #[test]
+fn check_prints_pool_counts_and_never_the_endpoint_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let token = "test-endpoint-token";
+    fs::write(
+        &path,
+        format!(
+            r#"schema = 1
+
+[[endpoints]]
+id = "ep_0123456789abcdef"
+name = "primary"
+endpoint = "https://relay.example"
+capabilities = ["tunnel"]
+auth = {{ type = "token", token = "{token}" }}
+
+[[pools]]
+id = "pool_0123456789abcdef"
+name = "default"
+members = [{{ endpoint = "ep_0123456789abcdef" }}]
+
+[[bindings]]
+client = "*"
+pool_ids = ["pool_0123456789abcdef"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = proxy_pool()
+        .args(["check", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in ["pool endpoints: 1", "pools: 1", "bindings: 1"] {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "missing {expected:?} in: {stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains(token),
+        "the endpoint token must never be printed"
+    );
+}
+
+#[test]
 fn check_rejects_broken_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

@@ -20,6 +20,35 @@ both proxy paths).
 | ---- | -------------- | ------ | ----- |
 |      |                |        |       |
 
+## Endpoint pools (M3)
+
+The automated counterpart is `crates/proxy/tests/pool_connect.rs` (failover,
+fail closed, strategies, concurrency and timeouts against local fake Workers)
+plus the strategy and health tests in `crates/core`. See `docs/pools.md` for
+the model and `docs/relay.md` for the Worker routes.
+
+1. Configure two tunnel endpoints and one pool with both members, plus a
+   `*` binding. `proxy-pool check` must print `pool endpoints: 2`,
+   `pools: 1`, `bindings: 1` and no credential.
+2. Start the proxy with debug logs: `RUST_LOG=debug proxy-pool run`.
+3. Send one provider request through the proxy. Confirm it succeeds and the
+   `CONNECT` log names the selected endpoint id.
+4. Stop one Worker (or point one endpoint at a dead host), then send another
+   request. Confirm it succeeds through the other endpoint, and that the log
+   shows the failed attempt on the dead endpoint and the id of the one that
+   carried the tunnel.
+5. Confirm the health lines: `health probe ok` for the live Worker and
+   `health probe failed` for the dead one, each naming the endpoint id and
+   never the credential.
+6. Remove the binding while keeping the pools, restart, and send a request.
+   Confirm `502 no usable pool for this client` and that the target is never
+   reached directly.
+7. Restore the Worker and the binding.
+
+| Date | Endpoints | Result | Notes |
+| ---- | --------- | ------ | ----- |
+|      |           |        |       |
+
 ## Relay tunnel (M2)
 
 The automated counterpart is `crates/proxy/tests/relay_connect.rs` (CONNECT

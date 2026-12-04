@@ -25,8 +25,14 @@ pub type WsStream = WebSocketStream<TcpStream>;
 pub enum Behavior {
     /// Reply `{ok:true}` and bridge frames to the TCP target.
     Bridge(SocketAddr),
-    /// Reply `{ok:true}` and send one binary frame, then wait for the client to close.
+    /// Reply `{ok:true}`, send one binary frame, then close.
     SendFrame(Vec<u8>),
+    /// Reply `{ok:true}`, send a Ping then a binary frame, and report the Pong.
+    PingThenBinary,
+    /// Reply `{ok:true}`, send a TEXT control frame then a binary frame.
+    TextThenBinary,
+    /// Reply `{ok:true}` and report the client's Close frame.
+    WaitClose,
     /// Reply `{ok:false,error:"version"}`.
     RejectVersion { detail: Option<String> },
     /// Reply `{ok:false,error:"target"}`.
@@ -54,6 +60,8 @@ impl Default for WorkerConfig {
 pub struct FakeWorker {
     pub addr: SocketAddr,
     pub handshake: oneshot::Receiver<Value>,
+    pub pong: oneshot::Receiver<()>,
+    pub close_seen: oneshot::Receiver<()>,
 }
 
 pub fn endpoint(addr: SocketAddr, token: &str, timeout_ms: u64) -> RelayEndpoint {
@@ -72,6 +80,10 @@ pub async fn start_worker(cfg: WorkerConfig) -> FakeWorker {
         .expect("worker binds");
     let addr = listener.local_addr().expect("worker address");
     let (handshake_tx, handshake_rx) = oneshot::channel();
+    let (pong_tx, pong_rx) = oneshot::channel();
+    let (close_tx, close_rx) = oneshot::channel();
+    let mut pong_tx = Some(pong_tx);
+    let mut close_tx = Some(close_tx);
 
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("worker accepts");
@@ -131,6 +143,53 @@ pub async fn start_worker(cfg: WorkerConfig) -> FakeWorker {
                     drain(ws).await;
                 }
             }
+            Behavior::PingThenBinary => {
+                if ws.send(Message::text(r#"{"ok":true}"#)).await.is_ok()
+                    && ws
+                        .send(Message::Ping(b"probe".to_vec().into()))
+                        .await
+                        .is_ok()
+                    && ws
+                        .send(Message::Binary(b"ok".to_vec().into()))
+                        .await
+                        .is_ok()
+                {
+                    while let Some(message) = ws.next().await {
+                        if matches!(message, Ok(Message::Pong(_))) {
+                            if let Some(tx) = pong_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+                    }
+                    drain(ws).await;
+                }
+            }
+            Behavior::TextThenBinary => {
+                if ws.send(Message::text(r#"{"ok":true}"#)).await.is_ok()
+                    && ws.send(Message::text("control")).await.is_ok()
+                    && ws
+                        .send(Message::Binary(b"ok".to_vec().into()))
+                        .await
+                        .is_ok()
+                {
+                    let _ = ws.close(None).await;
+                    drain(ws).await;
+                }
+            }
+            Behavior::WaitClose => {
+                if ws.send(Message::text(r#"{"ok":true}"#)).await.is_ok() {
+                    while let Some(message) = ws.next().await {
+                        if matches!(message, Ok(Message::Close(_))) {
+                            if let Some(tx) = close_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+                    }
+                    drain(ws).await;
+                }
+            }
             Behavior::RejectVersion { detail } => {
                 let reply = match detail {
                     Some(detail) => {
@@ -158,6 +217,8 @@ pub async fn start_worker(cfg: WorkerConfig) -> FakeWorker {
     FakeWorker {
         addr,
         handshake: handshake_rx,
+        pong: pong_rx,
+        close_seen: close_rx,
     }
 }
 

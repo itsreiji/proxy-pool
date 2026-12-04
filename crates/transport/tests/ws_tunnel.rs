@@ -3,13 +3,17 @@ mod common;
 use std::time::Duration;
 
 use common::{Behavior, FakeWorker, WorkerConfig, endpoint, start_echo, start_worker};
-use proxy_pool_transport::{Error, WsTunnel, tunnel_url};
+use proxy_pool_transport::{Error, RelayEndpoint, WsTunnel, tunnel_url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
+
+/// Not a secret: a fixed placeholder for the URL-credential rejection and the
+/// Basic-auth test, so no real credential lives in the source.
+const TEST_PASSWORD: &str = "pw-not-a-secret";
 
 /// The fake worker's SSRF override: the bridge target is a local echo, so the
 /// harness bypasses the Worker's public-target guard for tests only.
@@ -47,7 +51,7 @@ fn tunnel_url_normalizes() {
         "ws://w.example/tunnel"
     );
     assert!(matches!(
-        tunnel_url("https://user:secret@w.example"),
+        tunnel_url(&format!("https://user:{TEST_PASSWORD}@w.example")),
         Err(Error::InvalidUrl)
     ));
     assert!(matches!(
@@ -113,13 +117,13 @@ async fn basic_auth_is_sent_when_configured() {
     let echo = start_echo().await;
     let worker = start_worker(WorkerConfig {
         token: String::new(),
-        basic: Some(("user".to_string(), "pass".to_string())),
+        basic: Some(("user".to_string(), TEST_PASSWORD.to_string())),
         behavior: Behavior::Bridge(echo),
     })
     .await;
     let mut cfg = endpoint(worker.addr, "", 2000);
     cfg.username = "user".to_string();
-    cfg.password = "pass".to_string();
+    cfg.password = TEST_PASSWORD.to_string();
 
     let mut tunnel = WsTunnel::open(&cfg, "echo.test", 80)
         .await
@@ -230,4 +234,90 @@ async fn partial_reads_return_frame_remainder() {
         .expect("read times out")
         .expect("read");
     assert_eq!(n, 0, "frame exhausted, then EOF");
+}
+
+#[tokio::test]
+async fn wss_connects_with_tls_compiled_in() {
+    // Pin the crypto provider explicitly: with exactly one provider feature
+    // enabled this is a no-op, but it fails loudly if a second one is ever
+    // pulled in (rustls would otherwise panic while choosing).
+    #[allow(deprecated)] // ring is the only provider feature in this workspace
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+
+    // A plain listener that accepts and closes: the TLS handshake must fail
+    // with an i/o or websocket error, never a "TLS not compiled in" error or a
+    // CryptoProvider panic.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let addr = listener.local_addr().expect("listener address");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("listener accepts");
+        drop(stream);
+    });
+
+    let cfg = RelayEndpoint {
+        url: format!("wss://{addr}"),
+        token: common::TOKEN.to_string(),
+        timeout_ms: 2000,
+        ..RelayEndpoint::default()
+    };
+    let err = match WsTunnel::open(&cfg, "echo.test", 80).await {
+        Ok(_) => panic!("a closed listener cannot complete a wss handshake"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        !message.contains("TLS support not compiled"),
+        "TLS must be compiled in, got: {message}"
+    );
+    assert!(
+        matches!(err, Error::WebSocket(_) | Error::Io(_)),
+        "expected a websocket or i/o error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn ping_is_answered_with_pong() {
+    let worker = worker_with(Behavior::PingThenBinary).await;
+    let mut tunnel = open(&worker).await;
+
+    let mut buf = [0u8; 2];
+    timeout(WAIT, tunnel.read_exact(&mut buf))
+        .await
+        .expect("read times out")
+        .expect("read");
+    assert_eq!(&buf, b"ok", "ping is skipped, binary follows");
+
+    timeout(WAIT, worker.pong)
+        .await
+        .expect("worker saw the pong")
+        .expect("pong channel");
+}
+
+#[tokio::test]
+async fn text_after_handshake_is_ignored() {
+    let worker = worker_with(Behavior::TextThenBinary).await;
+    let mut tunnel = open(&worker).await;
+
+    let mut buf = [0u8; 2];
+    timeout(WAIT, tunnel.read_exact(&mut buf))
+        .await
+        .expect("read times out")
+        .expect("read");
+    assert_eq!(&buf, b"ok", "the text frame is not tunnel data");
+}
+
+#[tokio::test]
+async fn shutdown_sends_close() {
+    let worker = worker_with(Behavior::WaitClose).await;
+    let mut tunnel = open(&worker).await;
+
+    tunnel.shutdown().await.expect("shutdown");
+    timeout(WAIT, worker.close_seen)
+        .await
+        .expect("worker saw the close")
+        .expect("close channel");
 }

@@ -14,8 +14,11 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Bytes, Message, client::IntoClientRequest, error::Error as WsError},
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{
+        Bytes, Message, client::IntoClientRequest, error::Error as WsError,
+        protocol::WebSocketConfig,
+    },
 };
 use tracing::debug;
 use url::Url;
@@ -121,7 +124,12 @@ impl WsTunnel {
             request.headers_mut().insert("Proxy-Authorization", value);
         }
 
-        let (mut ws, _response) = match timeout(duration, connect_async(request)).await {
+        let (mut ws, _response) = match timeout(
+            duration,
+            connect_async_with_config(request, Some(ws_config()), false),
+        )
+        .await
+        {
             Err(_) => return Err(Error::Timeout),
             Ok(Err(err)) => return Err(Error::WebSocket(err)),
             Ok(Ok(pair)) => pair,
@@ -141,6 +149,16 @@ impl WsTunnel {
 
         Ok(Tunnel::new(ws, pending))
     }
+}
+
+/// Bounded WebSocket settings: the frame buffer cannot grow past one frame,
+/// and a stuck writer is capped at 1 MiB instead of the unbounded default.
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .write_buffer_size(MAX_FRAME)
+        .max_write_buffer_size(1024 * 1024)
+        .max_message_size(Some(16 * 1024 * 1024))
+        .max_frame_size(Some(16 * 1024 * 1024))
 }
 
 /// Hex nonce built from the wall clock, unique enough to correlate a handshake

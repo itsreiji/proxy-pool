@@ -162,3 +162,83 @@ fn xdg_wins_over_home() {
     assert_eq!(p, PathBuf::from("/home/u/.config/proxy-pool/config.toml"));
     assert!(config_path_from(None, None).is_none());
 }
+
+fn fetch_config() -> Config {
+    use proxy_pool_core::config::EndpointConfig;
+    Config {
+        endpoints: vec![EndpointConfig {
+            id: "ep_fetch".into(),
+            name: "fetch".into(),
+            endpoint: "https://relay.example/base".into(),
+            capabilities: vec![Capability::Fetch],
+            auth: EndpointAuth::Token {
+                token: "synthetic".into(),
+            },
+            ..EndpointConfig::default()
+        }],
+        ..Config::default()
+    }
+}
+
+#[test]
+fn invalid_approval_entries_fail_config_load_without_echoing_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for origin in [
+        "*",
+        "https://*.example",
+        "http://api.example",
+        "https://api.example/",
+        "https://api.example/path",
+        "https://api.example?private=value",
+        "https://api.example#fragment",
+        "https://user:fixture@api.example",
+        "https://@api.example",
+        "https:///api.example",
+        "https://api.example:0",
+        "https://api.example:",
+        "https://api.example:0443",
+        "https://api.example\\path",
+        "https://api%2eexample",
+        " https://api.example",
+        "https://api.example\n",
+    ] {
+        let mut cfg = fetch_config();
+        cfg.endpoints[0].allowed_origins = vec!["https://api.example".into(), origin.into()];
+        cfg.save(&path).unwrap();
+        let result = Config::load(&path);
+        assert!(result.is_err(), "invalid approval accepted");
+        let message = result.unwrap_err().to_string();
+        assert!(!message.contains(origin), "approval echoed in error");
+    }
+}
+
+#[test]
+fn schema_one_empty_approvals_and_vercel_fetch_only_remain_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = fetch_config();
+    for kind in [EndpointKind::Cloudflare, EndpointKind::Vercel] {
+        cfg.endpoints[0].kind = kind;
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.schema, 1);
+        assert!(loaded.endpoints[0].allowed_origins.is_empty());
+    }
+    cfg.endpoints[0].capabilities.push(Capability::Tunnel);
+    assert!(cfg.validate().is_err());
+    cfg.endpoints[0].kind = EndpointKind::Cloudflare;
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn fetch_config_requires_https_and_authentication() {
+    let mut cfg = fetch_config();
+    cfg.endpoints[0].allowed_origins = vec!["https://api.example".into()];
+    assert!(cfg.validate().is_ok());
+    cfg.endpoints[0].endpoint = "http://127.0.0.1:8787".into();
+    assert!(cfg.validate().is_err());
+    cfg.endpoints[0].endpoint = "https://relay.example".into();
+    cfg.endpoints[0].auth = EndpointAuth::default();
+    assert!(cfg.validate().is_err());
+}

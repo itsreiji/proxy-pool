@@ -178,6 +178,32 @@ rejected IPv4 address. Other special-use ranges (for example TEST-NET-1) are not
 The guard inspects the hostname string, not its resolution, so DNS rebinding
 remains a residual risk (`docs/relay.md`).
 
+### 2.6 Fetch destination primitives (M4 Task 1)
+
+The core syntax and approval policy exist; fetch transport, provider handlers
+and proxy dispatch remain planned. Shared examples are in
+`tests/fixtures/fetch-contract.json`.
+
+- `x-relay-target`: exactly one canonical ASCII HTTPS origin, at most 2048
+  bytes, without path, query, fragment or credentials. Lowercase canonical
+  hosts and implicit default port 443 are required; a non-default port is part
+  of the exact origin. No wildcard, suffix or subdomain approval matching.
+- `x-relay-path`: exactly one escaped path and optional query, at most 8192
+  bytes. It starts with one `/`. Escapes and repeated query fields preserve
+  their original bytes. Fragments, malformed escapes, raw non-ASCII or unsafe
+  characters, dot-segment normalization, authority-bearing paths, escaped
+  leading slash, backslashes and escaped control bytes are rejected.
+- Config approvals use the same canonical origin syntax. An invalid entry
+  rejects the configuration; an empty list loads but authorizes no fetch.
+- The fetch route is `/fetch` appended under the configured endpoint base,
+  alongside `/health`. Target HEAD uses `/fetch`, not the health route.
+  Allowed target methods are GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS.
+  CONNECT, TRACE, extension/control methods and upgrades are rejected.
+- Real fetch requires a fetch-capable HTTPS relay endpoint with a non-empty
+  token or both Basic fields. These prerequisites do not prove provider safety.
+  The relay must independently enforce public-only destination addresses at
+  connection time and verify TLS identity; syntax approval is not that boundary.
+
 ## 3. CLI surface
 
 ### 3.1 Implemented

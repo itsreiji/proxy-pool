@@ -158,6 +158,7 @@ pub struct EndpointConfig {
     pub endpoint: String,
     pub capabilities: Vec<Capability>,
     pub auth: EndpointAuth,
+    /// Exact canonical HTTPS origins; an empty list authorizes no fetch.
     pub allowed_origins: Vec<String>,
     pub enabled: bool,
     pub timeout_ms: u64,
@@ -487,6 +488,11 @@ impl Config {
                     "{label}: max_retries must be at most 8"
                 )));
             }
+            crate::fetch::OriginPolicy::new(&endpoint.allowed_origins).map_err(|_| {
+                Error::Invalid(format!(
+                    "{label}: allowed_origins must contain canonical HTTPS origins"
+                ))
+            })?;
         }
 
         let mut pool_ids: HashSet<&str> = HashSet::new();

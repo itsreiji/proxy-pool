@@ -83,7 +83,7 @@ Endpoint fields (`EndpointConfig`):
 | `endpoint` | required | Worker root URL: `https`, a host, no credentials, query or fragment |
 | `capabilities` | required | Non-empty, no duplicates: `tunnel`, `fetch` |
 | `auth` | required | `{ type = "token", token = ... }` or `{ type = "basic", user = ..., pass = ... }`; the struct default is an empty token, which validation rejects |
-| `allowed_origins` | `[]` | Accepted and stored; not used by the tunnel path |
+| `allowed_origins` | `[]` | Exact canonical ASCII HTTPS origins, with no path, query, fragment or credentials; default port 443 is omitted, other ports are exact. Invalid entries reject the config. Empty authorizes no fetch; not used by the tunnel path. Fetch dispatch is still planned (M4). |
 | `enabled` | `true` | Whether the pool may select it |
 | `timeout_ms` | `20000` | Per-attempt cap; at least 1000 |
 | `max_retries` | `1` | Extra tries per endpoint, at most 8 |

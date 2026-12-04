@@ -10,7 +10,7 @@ use proxy_pool_core::{
     config::{
         BindingConfig, Capability, Config, EndpointAuth, EndpointConfig, PoolConfig, PoolMember,
     },
-    fetch::FetchTarget,
+    fetch::{FetchTarget, OriginPolicy},
     pool::Resolution,
     strategy::{SelectionKey, Strategy},
 };
@@ -290,6 +290,47 @@ fn fetch_origin_is_approved_per_endpoint_exactly() {
 }
 
 #[test]
+fn one_invalid_origin_entry_fails_closed_without_echoing_it() {
+    // Config validation rejects this entry at load; the runtime is built
+    // directly so the eligibility path itself must fail closed.
+    let invalid = "https://api.example/v1";
+    let cfg = config(
+        vec![endpoint(
+            "ep_invalid",
+            &[Capability::Fetch],
+            &[ORIGIN, invalid],
+        )],
+        vec![pool("pool_a", Strategy::RoundRobin, &[("ep_invalid", 1)])],
+        Vec::new(),
+    );
+    let pools = runtime(&cfg);
+    let pool = &pools.registry.pools()[0];
+    let target = target(ORIGIN);
+
+    let available = pools.eligible(pool, PoolCapability::Fetch(&target));
+    assert!(
+        available.is_empty(),
+        "one invalid approval rejects the whole policy, even for an approved origin"
+    );
+    assert!(
+        pools
+            .select(pool, &available, &key(), Instant::now())
+            .is_none(),
+        "no candidate is selected"
+    );
+
+    let error = match OriginPolicy::new(&[invalid.to_string()]) {
+        Err(error) => error,
+        Ok(_) => panic!("an invalid approval entry must be rejected"),
+    };
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        !rendered.contains(invalid),
+        "the invalid entry is never echoed"
+    );
+}
+
+#[test]
 fn selection_never_uses_a_filtered_out_member() {
     let cfg = config(
         vec![
@@ -460,7 +501,7 @@ fn selection_state_survives_candidate_changes() {
 }
 
 #[test]
-fn bound_pool_never_resolves_to_legacy_on_exhaustion() {
+fn bound_pool_with_no_eligible_member_still_resolves_bound() {
     let cfg = config(
         vec![endpoint(
             "ep_fetch",

@@ -22,7 +22,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::http_forward;
+use crate::{health::spawn_health_monitor, http_forward, pool::PoolRuntime};
 
 pub(crate) type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
@@ -35,21 +35,35 @@ pub(crate) struct ProxyState {
     pub(crate) client: Client<HttpConnector, Incoming>,
     pub(crate) semaphore: Arc<Semaphore>,
     pub(crate) shutdown: watch::Sender<bool>,
+    pub(crate) pools: Option<Arc<PoolRuntime>>,
+    /// The address of the client this request arrived from.
+    pub(crate) peer: SocketAddr,
 }
 
 pub struct ProxyServer {
     listener: TcpListener,
     cfg: ProxyConfig,
     relay: RelayConfig,
+    pools: Option<Arc<PoolRuntime>>,
     addr: SocketAddr,
 }
 
 impl ProxyServer {
     pub fn bind(cfg: ProxyConfig) -> std::io::Result<ProxyServer> {
-        ProxyServer::bind_with_relay(cfg, RelayConfig::default())
+        ProxyServer::bind_with_options(cfg, RelayConfig::default(), None)
     }
 
     pub fn bind_with_relay(cfg: ProxyConfig, relay: RelayConfig) -> std::io::Result<ProxyServer> {
+        ProxyServer::bind_with_options(cfg, relay, None)
+    }
+
+    /// Binds the listener with the full routing configuration: the legacy
+    /// relay and, when pools are configured, their runtime.
+    pub fn bind_with_options(
+        cfg: ProxyConfig,
+        relay: RelayConfig,
+        pools: Option<Arc<PoolRuntime>>,
+    ) -> std::io::Result<ProxyServer> {
         let listener = std::net::TcpListener::bind(cfg.bind)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -58,6 +72,7 @@ impl ProxyServer {
             listener,
             cfg,
             relay,
+            pools,
             addr,
         })
     }
@@ -71,17 +86,22 @@ impl ProxyServer {
             listener,
             cfg,
             relay,
+            pools,
             addr: _,
         } = self;
         let max_connections = cfg.max_connections;
         let (shutdown_tx, _) = watch::channel(false);
-        let state = ProxyState {
-            cfg,
-            relay,
-            client: Client::builder(TokioExecutor::new()).build_http(),
-            semaphore: Arc::new(Semaphore::new(max_connections)),
-            shutdown: shutdown_tx,
-        };
+        if let Some(pools) = &pools {
+            // Detached on purpose: it observes the same shutdown channel and
+            // exits on its own, so a slow probe never delays the drain.
+            spawn_health_monitor(
+                Arc::clone(&pools.registry),
+                Arc::clone(&pools.health),
+                shutdown_tx.subscribe(),
+            );
+        }
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let semaphore = Arc::new(Semaphore::new(max_connections));
 
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
@@ -92,7 +112,15 @@ impl ProxyServer {
                     if let Err(error) = stream.set_nodelay(true) {
                         tracing::debug!(%peer, %error, "failed to set TCP_NODELAY");
                     }
-                    let state = state.clone();
+                    let state = ProxyState {
+                        cfg: cfg.clone(),
+                        relay: relay.clone(),
+                        client: client.clone(),
+                        semaphore: Arc::clone(&semaphore),
+                        shutdown: shutdown_tx.clone(),
+                        pools: pools.clone(),
+                        peer,
+                    };
                     connections.spawn(async move {
                         let _permit = match state.semaphore.clone().acquire_owned().await {
                             Ok(permit) => permit,
@@ -116,7 +144,7 @@ impl ProxyServer {
             }
         }
 
-        let _ = state.shutdown.send(true);
+        let _ = shutdown_tx.send(true);
         let drain = async { while connections.join_next().await.is_some() {} };
         if tokio::time::timeout(DRAIN_TIMEOUT, drain).await.is_err() {
             connections.abort_all();
@@ -134,6 +162,9 @@ async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody
         return crate::connect::handle_connect(req, state).await;
     }
     if req.uri().scheme().is_some() {
+        if let Some(unavailable) = crate::connect::fetch_unavailable(&state) {
+            return unavailable;
+        }
         return http_forward::handle(req, &state).await;
     }
     text_response(

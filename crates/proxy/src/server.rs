@@ -1,0 +1,146 @@
+use std::{convert::Infallible, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo},
+};
+use proxy_pool_core::config::ProxyConfig;
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::JoinSet,
+};
+
+use crate::http_forward;
+
+pub(crate) type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub(crate) struct ProxyState {
+    pub(crate) cfg: ProxyConfig,
+    pub(crate) client: Client<HttpConnector, Incoming>,
+    pub(crate) semaphore: Arc<Semaphore>,
+    pub(crate) shutdown: watch::Sender<bool>,
+}
+
+pub struct ProxyServer {
+    listener: TcpListener,
+    cfg: ProxyConfig,
+    addr: SocketAddr,
+}
+
+impl ProxyServer {
+    pub fn bind(cfg: ProxyConfig) -> std::io::Result<ProxyServer> {
+        let listener = std::net::TcpListener::bind(cfg.bind)?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let listener = TcpListener::from_std(listener)?;
+        Ok(ProxyServer {
+            listener,
+            cfg,
+            addr,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn serve(self, shutdown: impl Future<Output = ()> + Send) -> std::io::Result<()> {
+        let ProxyServer {
+            listener,
+            cfg,
+            addr: _,
+        } = self;
+        let max_connections = cfg.max_connections;
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = ProxyState {
+            cfg,
+            client: Client::builder(TokioExecutor::new()).build_http(),
+            semaphore: Arc::new(Semaphore::new(max_connections)),
+            shutdown: shutdown_tx,
+        };
+
+        tokio::pin!(shutdown);
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, peer) = accepted?;
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::debug!(%peer, %error, "failed to set TCP_NODELAY");
+                    }
+                    let state = state.clone();
+                    connections.spawn(async move {
+                        let _permit = match state.semaphore.clone().acquire_owned().await {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        };
+                        let service = service_fn(move |req| {
+                            let state = state.clone();
+                            async move { Ok::<_, Infallible>(handle(req, state).await) }
+                        });
+                        let served = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(stream), service)
+                            .with_upgrades()
+                            .await;
+                        if let Err(error) = served {
+                            tracing::debug!(%peer, %error, "connection error");
+                        }
+                    });
+                }
+                _ = &mut shutdown => break,
+            }
+        }
+
+        let _ = state.shutdown.send(true);
+        let drain = async { while connections.join_next().await.is_some() {} };
+        if tokio::time::timeout(DRAIN_TIMEOUT, drain).await.is_err() {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }
+        Ok(())
+    }
+}
+
+async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
+    if req.method() == Method::CONNECT {
+        // TODO(Task 6): replace with connect::handle_connect.
+        return text_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "CONNECT is not implemented yet\n",
+        );
+    }
+    if req.uri().scheme().is_some() {
+        return http_forward::handle(req, &state).await;
+    }
+    text_response(
+        StatusCode::BAD_REQUEST,
+        "absolute-form request required (configure this as an HTTP proxy)\n",
+    )
+}
+
+pub(crate) fn text_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .body(full_body(body))
+        .expect("static response is valid")
+}
+
+pub(crate) fn full_body(bytes: impl Into<Bytes>) -> ProxyBody {
+    Full::new(bytes.into()).map_err(infallible).boxed()
+}
+
+fn infallible(never: Infallible) -> hyper::Error {
+    match never {}
+}

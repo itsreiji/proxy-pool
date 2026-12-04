@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    fmt, io,
+    io,
     pin::Pin,
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -8,6 +8,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use proxy_pool_core::config::RelayConfig;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
@@ -35,37 +36,6 @@ const MAX_HANDSHAKE_BYTES: usize = 4096;
 /// Maximum payload accepted by one [`AsyncWrite::poll_write`] call, so a write
 /// never grows the frame buffer without bound.
 const MAX_FRAME: usize = 64 * 1024;
-
-/// Minimal relay connection settings.
-///
-/// Placeholder until `proxy-pool-core` grows its `RelayConfig` (M2 Task 4);
-/// [`WsTunnel::open`] takes this type for now and Task 4 adapts it to core's
-/// config.
-#[derive(Clone, Default)]
-pub struct RelayEndpoint {
-    /// Worker endpoint, e.g. `https://magpie-relay-1.example.workers.dev`.
-    pub url: String,
-    /// Relay token sent as `x-relay-auth`.
-    pub token: String,
-    /// Basic auth username, used when no token is set.
-    pub username: String,
-    /// Basic auth password, used when no token is set.
-    pub password: String,
-    /// Connect and handshake timeout in milliseconds.
-    pub timeout_ms: u64,
-}
-
-impl fmt::Debug for RelayEndpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayEndpoint")
-            .field("url", &self.url)
-            .field("token", &"<redacted>")
-            .field("username", &self.username)
-            .field("password", &"<redacted>")
-            .field("timeout_ms", &self.timeout_ms)
-            .finish()
-    }
-}
 
 /// Normalize a relay endpoint into the tunnel WebSocket URL.
 ///
@@ -106,7 +76,7 @@ impl WsTunnel {
     ///
     /// Sends the versioned handshake and returns once the worker accepted the
     /// target. The connection and the handshake share `cfg.timeout_ms`.
-    pub async fn open(cfg: &RelayEndpoint, host: &str, port: u16) -> Result<Tunnel, Error> {
+    pub async fn open(cfg: &RelayConfig, host: &str, port: u16) -> Result<Tunnel, Error> {
         let url = tunnel_url(&cfg.url)?;
         let duration = Duration::from_millis(cfg.timeout_ms.max(1));
 
@@ -427,31 +397,5 @@ fn ws_err_to_io(err: WsError) -> io::Error {
     match err {
         WsError::Io(err) => err,
         other => io::Error::other(other.to_string()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::RelayEndpoint;
-
-    #[test]
-    fn relay_endpoint_debug_redacts_credentials() {
-        let cfg = RelayEndpoint {
-            url: "https://relay.example".to_string(),
-            token: "test-token-value".to_string(),
-            username: "user".to_string(),
-            password: "test-password-value".to_string(),
-            timeout_ms: 1000,
-        };
-        let debug = format!("{cfg:?}");
-        assert!(
-            !debug.contains("test-token-value"),
-            "token must not be printed"
-        );
-        assert!(
-            !debug.contains("test-password-value"),
-            "password must not be printed"
-        );
-        assert!(debug.contains("relay.example"), "endpoint stays visible");
     }
 }

@@ -6,9 +6,19 @@ use hyper::{
     body::{Bytes, Incoming},
 };
 use hyper_util::rt::TokioIo;
-use tokio::{io::copy_bidirectional, net::TcpStream};
+use proxy_pool_transport::{Error as TunnelError, WsTunnel};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, copy_bidirectional},
+    net::TcpStream,
+};
 
 use crate::server::{ProxyBody, ProxyState, text_response};
+
+/// Anything a CONNECT tunnel can be copied to: a direct TCP stream or a relay
+/// tunnel. A blanket impl covers every `AsyncRead + AsyncWrite` stream.
+pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 pub(crate) async fn handle_connect(
     req: Request<Incoming>,
@@ -23,23 +33,47 @@ pub(crate) async fn handle_connect(
         tracing::debug!("CONNECT with a malformed authority");
         return text_response(StatusCode::BAD_REQUEST, "malformed CONNECT authority\n");
     };
-    tracing::debug!(%host, port, "CONNECT");
+    // The relay handshake has its own budget; the smaller of the two caps the
+    // whole CONNECT setup so neither timeout can be exceeded.
+    let timeout_ms = if state.relay.enabled {
+        state.cfg.connect_timeout_ms.min(state.relay.timeout_ms)
+    } else {
+        state.cfg.connect_timeout_ms
+    };
+    let connect_timeout = Duration::from_millis(timeout_ms);
 
-    let connect_timeout = Duration::from_millis(state.cfg.connect_timeout_ms);
-    let upstream = match tokio::time::timeout(
-        connect_timeout,
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            tracing::debug!(%host, port, %error, "CONNECT upstream failed");
-            return text_response(StatusCode::BAD_GATEWAY, "bad gateway\n");
+    let upstream: Box<dyn AsyncReadWrite> = if state.relay.enabled {
+        tracing::debug!(%host, port, transport = "relay", "CONNECT");
+        match tokio::time::timeout(connect_timeout, WsTunnel::open(&state.relay, &host, port)).await
+        {
+            Ok(Ok(tunnel)) => Box::new(tunnel),
+            Ok(Err(error)) => {
+                let timed_out = matches!(error, TunnelError::Timeout);
+                tracing::debug!(%host, port, %error, "CONNECT relay failed");
+                return if timed_out {
+                    text_response(StatusCode::GATEWAY_TIMEOUT, "gateway timeout\n")
+                } else {
+                    text_response(StatusCode::BAD_GATEWAY, "bad gateway\n")
+                };
+            }
+            Err(_) => {
+                tracing::debug!(%host, port, "CONNECT relay timed out");
+                return text_response(StatusCode::GATEWAY_TIMEOUT, "gateway timeout\n");
+            }
         }
-        Err(_) => {
-            tracing::debug!(%host, port, "CONNECT upstream timed out");
-            return text_response(StatusCode::GATEWAY_TIMEOUT, "gateway timeout\n");
+    } else {
+        tracing::debug!(%host, port, transport = "direct", "CONNECT");
+        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
+        {
+            Ok(Ok(stream)) => Box::new(stream),
+            Ok(Err(error)) => {
+                tracing::debug!(%host, port, %error, "CONNECT upstream failed");
+                return text_response(StatusCode::BAD_GATEWAY, "bad gateway\n");
+            }
+            Err(_) => {
+                tracing::debug!(%host, port, "CONNECT upstream timed out");
+                return text_response(StatusCode::GATEWAY_TIMEOUT, "gateway timeout\n");
+            }
         }
     };
 

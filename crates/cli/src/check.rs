@@ -29,5 +29,10 @@ pub fn run(args: Args) -> Result<(), Error> {
     println!("pool endpoints: 0");
     println!("proxy bind: {}", config.proxy.bind);
     println!("web bind: {}", config.web.bind);
+    if config.relay.enabled {
+        println!("relay: {} (tunnel)", config.relay.url);
+    } else {
+        println!("relay: disabled");
+    }
     Ok(())
 }

@@ -32,7 +32,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
     }
     config.validate()?;
 
-    let server = ProxyServer::bind(config.proxy.clone())?;
+    let server = ProxyServer::bind_with_relay(config.proxy.clone(), config.relay.clone())?;
     tracing::info!("proxy listening on {} (http)", server.local_addr());
     server
         .serve(async {

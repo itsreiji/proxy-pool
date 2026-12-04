@@ -14,7 +14,7 @@ use hyper_util::{
 };
 use proxy_pool_core::{
     auth::{constant_time_eq, parse_basic_auth, verify_password},
-    config::ProxyConfig,
+    config::{ProxyConfig, RelayConfig},
 };
 use tokio::{
     net::TcpListener,
@@ -31,6 +31,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub(crate) struct ProxyState {
     pub(crate) cfg: ProxyConfig,
+    pub(crate) relay: RelayConfig,
     pub(crate) client: Client<HttpConnector, Incoming>,
     pub(crate) semaphore: Arc<Semaphore>,
     pub(crate) shutdown: watch::Sender<bool>,
@@ -39,11 +40,16 @@ pub(crate) struct ProxyState {
 pub struct ProxyServer {
     listener: TcpListener,
     cfg: ProxyConfig,
+    relay: RelayConfig,
     addr: SocketAddr,
 }
 
 impl ProxyServer {
     pub fn bind(cfg: ProxyConfig) -> std::io::Result<ProxyServer> {
+        ProxyServer::bind_with_relay(cfg, RelayConfig::default())
+    }
+
+    pub fn bind_with_relay(cfg: ProxyConfig, relay: RelayConfig) -> std::io::Result<ProxyServer> {
         let listener = std::net::TcpListener::bind(cfg.bind)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -51,6 +57,7 @@ impl ProxyServer {
         Ok(ProxyServer {
             listener,
             cfg,
+            relay,
             addr,
         })
     }
@@ -63,12 +70,14 @@ impl ProxyServer {
         let ProxyServer {
             listener,
             cfg,
+            relay,
             addr: _,
         } = self;
         let max_connections = cfg.max_connections;
         let (shutdown_tx, _) = watch::channel(false);
         let state = ProxyState {
             cfg,
+            relay,
             client: Client::builder(TokioExecutor::new()).build_http(),
             semaphore: Arc::new(Semaphore::new(max_connections)),
             shutdown: shutdown_tx,

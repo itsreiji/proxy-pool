@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
 use http::Response as HttpResponse;
-use proxy_pool_transport::RelayEndpoint;
+use proxy_pool_core::config::RelayConfig;
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -64,13 +64,12 @@ pub struct FakeWorker {
     pub close_seen: oneshot::Receiver<()>,
 }
 
-pub fn endpoint(addr: SocketAddr, token: &str, timeout_ms: u64) -> RelayEndpoint {
-    RelayEndpoint {
+pub fn endpoint(addr: SocketAddr, token: &str, timeout_ms: u64) -> RelayConfig {
+    RelayConfig {
         url: format!("ws://{addr}"),
         token: token.to_string(),
-        username: String::new(),
-        password: String::new(),
         timeout_ms,
+        ..RelayConfig::default()
     }
 }
 

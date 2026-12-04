@@ -3,7 +3,8 @@ mod common;
 use std::time::Duration;
 
 use common::{Behavior, FakeWorker, WorkerConfig, endpoint, start_echo, start_worker};
-use proxy_pool_transport::{Error, RelayEndpoint, WsTunnel, tunnel_url};
+use proxy_pool_core::config::RelayConfig;
+use proxy_pool_transport::{Error, WsTunnel, tunnel_url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
@@ -258,11 +259,11 @@ async fn wss_connects_with_tls_compiled_in() {
         drop(stream);
     });
 
-    let cfg = RelayEndpoint {
+    let cfg = RelayConfig {
         url: format!("wss://{addr}"),
         token: common::TOKEN.to_string(),
         timeout_ms: 2000,
-        ..RelayEndpoint::default()
+        ..RelayConfig::default()
     };
     let err = match WsTunnel::open(&cfg, "echo.test", 80).await {
         Ok(_) => panic!("a closed listener cannot complete a wss handshake"),

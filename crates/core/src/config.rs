@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    env, fmt, fs,
     io::Write,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -17,6 +17,7 @@ pub struct Config {
     pub schema: u32,
     pub web: WebConfig,
     pub proxy: ProxyConfig,
+    pub relay: RelayConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,12 +48,94 @@ pub struct ProxyConfig {
     pub max_connections: usize,
 }
 
+/// Relay connection settings.
+///
+/// The token and password are write-only secrets: the manual [`fmt::Debug`]
+/// implementation redacts them so a logged config can never leak them.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayConfig {
+    pub enabled: bool,
+    /// Worker endpoint, e.g. `https://magpie-relay-1.example.workers.dev`.
+    pub url: String,
+    /// Relay token sent as `x-relay-auth`.
+    pub token: String,
+    /// Basic auth username, used when no token is set.
+    pub username: String,
+    /// Basic auth password, used when no token is set.
+    pub password: String,
+    /// Connect and handshake timeout in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("enabled", &self.enabled)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            token: String::new(),
+            username: String::new(),
+            password: String::new(),
+            timeout_ms: 10_000,
+        }
+    }
+}
+
+impl RelayConfig {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.timeout_ms < 1000 {
+            return Err(Error::Invalid(
+                "relay timeout_ms must be at least 1000".into(),
+            ));
+        }
+        if !self.password.is_empty() && self.username.is_empty() {
+            return Err(Error::Invalid(
+                "relay username is required when a password is set".into(),
+            ));
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.url.is_empty() {
+            return Err(Error::Invalid(
+                "relay url is required when the relay is enabled".into(),
+            ));
+        }
+        // Never echo the url in the error: it may embed credentials.
+        let url = url::Url::parse(&self.url)
+            .map_err(|_| Error::Invalid("relay url is not a valid URL".into()))?;
+        if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+            return Err(Error::Invalid(
+                "relay url must use http, https, ws or wss".into(),
+            ));
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(Error::Invalid("relay url has no host".into()));
+        }
+        Ok(())
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             schema: SCHEMA_VERSION,
             web: WebConfig::default(),
             proxy: ProxyConfig::default(),
+            relay: RelayConfig::default(),
         }
     }
 }
@@ -128,6 +211,7 @@ impl Config {
                 "max_connections must be greater than 0".into(),
             ));
         }
+        self.relay.validate()?;
         Ok(())
     }
 
@@ -284,6 +368,120 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn relay_defaults_are_disabled_and_valid() {
+        let relay = RelayConfig::default();
+        assert!(!relay.enabled);
+        assert!(relay.url.is_empty());
+        assert_eq!(relay.timeout_ms, 10_000);
+        assert!(Config::default().validate().is_ok());
+    }
+
+    #[test]
+    fn relay_enabled_requires_a_url() {
+        let mut cfg = Config::default();
+        cfg.relay.enabled = true;
+        assert!(matches!(cfg.validate(), Err(Error::Invalid(_))));
+        cfg.relay.url = "https://relay.example".into();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn relay_url_must_be_http_or_ws_with_a_host() {
+        let mut cfg = Config::default();
+        cfg.relay.enabled = true;
+        for url in [
+            "not a url",
+            "relay.example",
+            "https://",
+            "ftp://relay.example",
+        ] {
+            cfg.relay.url = url.into();
+            assert!(matches!(cfg.validate(), Err(Error::Invalid(_))), "{url}");
+        }
+        for url in [
+            "https://relay.example",
+            "http://relay.example:8787",
+            "wss://relay.example/tunnel",
+            "ws://127.0.0.1:8787",
+        ] {
+            cfg.relay.url = url.into();
+            assert!(cfg.validate().is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn relay_timeout_below_one_second_is_invalid() {
+        let mut cfg = Config::default();
+        cfg.relay.timeout_ms = 999;
+        assert!(matches!(cfg.validate(), Err(Error::Invalid(_))));
+        cfg.relay.timeout_ms = 1000;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn relay_password_requires_a_username() {
+        let mut cfg = Config::default();
+        cfg.relay.password = "relay-password".into();
+        assert!(matches!(cfg.validate(), Err(Error::Invalid(_))));
+        cfg.relay.username = "relay-user".into();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn m1_toml_without_relay_still_loads() {
+        let text = r#"
+schema = 1
+
+[web]
+bind = "127.0.0.1:8787"
+
+[proxy]
+bind = "127.0.0.1:3333"
+"#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.relay, RelayConfig::default());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn relay_fields_survive_a_toml_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.relay = RelayConfig {
+            enabled: true,
+            url: "https://relay.example".into(),
+            token: "relay-token".into(),
+            username: "relay-user".into(),
+            password: "relay-password".into(),
+            timeout_ms: 5000,
+        };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.relay, back.relay);
+    }
+
+    #[test]
+    fn relay_debug_redacts_credentials() {
+        let relay = RelayConfig {
+            enabled: true,
+            url: "https://relay.example".into(),
+            token: "secret-token-value".into(),
+            username: "relay-user".into(),
+            password: "secret-password-value".into(),
+            timeout_ms: 1000,
+        };
+        let debug = format!("{relay:?}");
+        assert!(
+            !debug.contains("secret-token-value"),
+            "token must not be printed"
+        );
+        assert!(
+            !debug.contains("secret-password-value"),
+            "password must not be printed"
+        );
+        assert!(debug.contains("relay.example"), "endpoint stays visible");
     }
 
     #[cfg(unix)]

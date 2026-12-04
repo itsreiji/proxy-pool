@@ -4,7 +4,7 @@
 | --- | --- |
 | Document | Business Requirement Document |
 | Product | proxy-pool |
-| Scope | The repository at milestones M1 and M2, plus the planned M3 to M7 scope in `docs/PLAN.md` |
+| Scope | The repository at milestones M1-M4, plus the planned M5 to M7 scope in `docs/PLAN.md`; provider fetch egress remains gated |
 | Status | Draft for review |
 | Audience | The operator who runs magpie and deploys relays, and anyone maintaining this repository |
 
@@ -31,8 +31,8 @@ The primary user is one operator on Linux, often on a laptop or a small server (
 - HTTP proxy listener with absolute-form forwarding and CONNECT, plus Basic proxy auth (implemented).
 - Cloudflare Worker WebSocket tunnel relay with a versioned handshake (implemented).
 - SOCKS5 and HTTPS listeners (planned M6).
-- Pool model: endpoints, pools, bindings, strategies, health, failover (planned M3).
-- Fetch relay and Vercel deployment (planned M4).
+- Pool model: endpoints, pools, bindings, strategies, health, failover (implemented M3).
+- Fetch relay and Vercel deployment (implemented locally M4; provider egress disabled and FR-011 still planned).
 - Dioxus web UI for administration (planned M5).
 - Config schema with 0600 atomic writes and Argon2id password hashes (implemented, schema 1).
 - Packaging for Linux (planned M7).

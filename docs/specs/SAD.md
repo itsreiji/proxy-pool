@@ -1,8 +1,9 @@
 # Software Architecture Document
 
-Status: current for M1 and M2. Sections marked Planned cover M3-M7 and are not
-implemented. Source of truth for the spec is `docs/PLAN.md`; this document
-records the architecture as built and as intended.
+Status: current for M1-M4; provider fetch egress is disabled. Sections marked
+Planned cover M5-M7 and are not implemented. Source of truth for the spec is
+`docs/PLAN.md`; this document records the architecture as built and as
+intended.
 
 ## 1. Purpose and scope
 
@@ -13,7 +14,8 @@ as an ordinary HTTP/HTTPS/SOCKS5 proxy; no magpie code changes are involved.
 
 In scope: proxy listeners (HTTP implemented; HTTPS and SOCKS5 Planned M6),
 proxy authentication, CONNECT tunneling, relay transport, pool management
-(Planned M3), fetch relay and Vercel (Planned M4), Dioxus web UI (Planned M5),
+(implemented M3), fetch relay and Vercel (implemented locally M4; provider
+egress disabled and FR-011 still planned), Dioxus web UI (Planned M5),
 packaging (Planned M7).
 
 Out of scope: terminating upstream TLS (the proxy stays out of the encrypted
@@ -27,8 +29,8 @@ flowchart LR
     browser["Operator browser (Planned M5)"] -->|"HTTP + JWT cookie"| pp
     cfg[("config.toml, mode 0600")] --- pp
     pp -->|"WebSocket tunnel (M2)"| cf["Cloudflare Worker relay"]
-    pp -->|"fetch relay (Planned M4)"| cf
-    pp -->|"fetch relay (Planned M4)"| vercel["Vercel relay"]
+    pp -->|"fetch relay (M4)"| cf
+    pp -->|"fetch relay (M4)"| vercel["Vercel relay"]
     pp -->|"direct TCP when relay is disabled"| target["Upstream target"]
     cf -->|"connect() TCP"| target
     vercel -->|"fetch()"| target
@@ -50,9 +52,10 @@ Implemented crates:
 | `proxy-pool-transport` | `crates/transport` | Relay WebSocket client and the `AsyncRead + AsyncWrite` tunnel adapter |
 | `proxy-pool-cli` | `crates/cli` | `proxy-pool` binary: `init`, `run`, `check` |
 
-Planned crates (M3-M7): `worker` (Cloudflare/Vercel deploy APIs and Worker
+Planned crates (M5-M7): `worker` (Cloudflare/Vercel deploy APIs and Worker
 templates), `server` (axum plus Dioxus fullstack, JWT, API), `ui` (Dioxus web
-app). The Worker template itself exists at `workers/cloudflare-tunnel/`.
+app). The Worker template itself exists at `workers/cloudflare-tunnel/`; the
+M4 Vercel deploy command is in `crates/cli/src/deploy`.
 
 Dependency direction is acyclic: `cli` depends on `core` and `proxy`; `proxy`
 depends on `core` and `transport`; `transport` depends on `core`; `core`
@@ -75,7 +78,7 @@ Rationale: CONNECT requires raw bytes after a successful upgrade, which only
 Cloudflare Workers can provide (`WebSocketPair` plus `connect()` from
 `cloudflare:sockets`); Vercel functions have neither WebSocket upgrade nor raw
 TCP, so they serve fetch only. Endpoints will carry `capabilities` and Vercel
-endpoints will be marked fetch only (Planned M3/M4).
+endpoints will be marked fetch only (M3/M4).
 
 AD-4: Expose the tunnel as the tokio IO traits instead of a custom transport
 trait.
@@ -111,7 +114,7 @@ This matches the project rule that secrets never appear in logs or errors.
 - Web listener on loopback by default (`127.0.0.1:8787`); wired up in M5.
 - The Cloudflare Worker is deployed separately with `npx wrangler deploy` and
   receives its credential through `wrangler secret` (`docs/relay.md`).
-- No database: state is the config file plus in-memory health (Planned M3)
+- No database: state is the config file plus in-memory health (M3)
   and traffic counters (Planned M5).
 - Public exposure is the operator's choice; the plan says a public bind should
   sit behind TLS and credentials (`docs/PLAN.md` section 9).
@@ -132,7 +135,7 @@ This matches the project rule that secrets never appear in logs or errors.
   and port.
 - Worker: credential required before upgrade, SSRF guard on the target, no
   credential echo, hop-by-hop headers stripped on the Rust absolute-form path
-  (the fetch relay is Planned M4).
+  (the fetch relay is implemented locally in M4; provider egress is disabled).
 - Residual risk: the Worker SSRF guard inspects the hostname string, not the
   resolved address, so DNS rebinding remains possible (`docs/relay.md`).
 
@@ -147,7 +150,7 @@ This matches the project rule that secrets never appear in logs or errors.
 - Errors are mapped to explicit HTTP statuses (400, 407, 502, 504) instead of
   hanging.
 - Fail-closed pool behavior, bounded selection attempts and pre-egress-only
-  retries are Planned M3.
+  retries were added in M3.
 
 ### Performance
 
@@ -156,7 +159,7 @@ This matches the project rule that secrets never appear in logs or errors.
   partial WebSocket frames instead of buffering whole frames.
 - Bounded WebSocket buffers (64 KiB write frame, 1 MiB max write buffer,
   16 MiB max message) and TCP_NODELAY on accepted sockets.
-- Per-endpoint concurrency caps are Planned M3.
+- Per-endpoint concurrency caps were added in M3.
 
 ### Operability
 
@@ -191,9 +194,9 @@ This matches the project rule that secrets never appear in logs or errors.
   service (Planned M5).
 - A single-process design has no horizontal scale story; the connection
   semaphore bounds accepted connections (not upgraded tunnels), and the
-  per-endpoint caps (Planned M3) set the rest of the ceiling.
+  per-endpoint caps (M3) set the rest of the ceiling.
 - Cloudflare-only CONNECT means a Vercel-only pool cannot serve HTTPS clients;
-  capability gating must fail with an explicit error (Planned M3/M4).
+  capability gating must fail with an explicit error (M3/M4).
 - The SSRF guard is a policy check, not a network boundary; DNS rebinding is
   documented rather than solved.
 - `schema = 1` has no migration engine yet; adding fields relies on serde

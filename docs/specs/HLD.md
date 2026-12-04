@@ -1,8 +1,9 @@
 # High-Level Design
 
-Status: describes M1 and M2 as implemented. Subsystems marked Planned belong to
-M3-M7. Companion documents: `SAD.md` (architecture and rationale), `LLD.md`
-(crate internals), `TDD.md` (mechanism design).
+Status: describes M1-M4 as implemented; provider fetch egress is disabled.
+Subsystems marked Planned belong to M5-M7. Companion documents: `SAD.md`
+(architecture and rationale), `LLD.md` (crate internals), `TDD.md` (mechanism
+design).
 
 ## 1. Purpose
 
@@ -21,7 +22,7 @@ flowchart TB
     proxy --> transport["crates/transport: tunnel, error"]
     transport --> core
     transport --> worker["workers/cloudflare-tunnel: WS tunnel + connect()"]
-    core -. "planned pool state (M3)" .-> planned["Planned crates: worker, server, ui (M3-M7)"]
+    core -. "pool state (M3)" .-> planned["Planned crates: worker, server, ui (M5-M7)"]
 ```
 
 ## 3. Crate responsibilities and interfaces
@@ -33,10 +34,11 @@ flowchart TB
 | `proxy-pool-transport` | Relay WebSocket client and byte-stream adapter | `WsTunnel::open(&RelayConfig, host, port) -> Result<Tunnel, Error>`, `tunnel_url`, `Tunnel: AsyncRead + AsyncWrite` |
 | `proxy-pool-cli` | The `proxy-pool` executable | clap subcommands `init`, `run`, `check`; `Error` mapping to exit codes |
 
-Planned interfaces (M3-M7): a `worker` crate for deploy APIs, a `server` crate
+Planned interfaces (M5-M7): a `worker` crate for deploy APIs, a `server` crate
 for axum plus Dioxus fullstack server functions and JWT, and a `ui` crate for
 the Dioxus web app. Pool types (endpoints, pools, bindings, strategies, health)
-land in `core` first so CLI, server and UI share them.
+land in `core` first so CLI, server and UI share them. The M4 Vercel deploy
+command currently lives in `crates/cli/src/deploy`.
 
 ## 4. Data flows
 
@@ -56,7 +58,7 @@ land in `core` first so CLI, server and UI share them.
    runs until Ctrl-C.
 
 `check` performs steps 1 and 2 only and prints listener lines, `pool
-endpoints: 0` (pool state is Planned M3), and the relay host or `relay:
+endpoints: 0` (pool state was added in M3), and the relay host or `relay:
 disabled`, never credentials.
 
 ### 4.2 HTTP absolute-form request
@@ -142,8 +144,10 @@ both the WebSocket connect and the handshake.
 
 ### 4.5 Worker request handling
 
-1. `fetch` accepts only `GET /tunnel` with `Upgrade: websocket` (404, 405, 426
-   otherwise).
+1. `fetch` routes `/health` and `/fetch` to the shared fetch handler and serves
+   `GET /tunnel` with `Upgrade: websocket` as the tunnel (405 for another
+   method, 426 without the upgrade). Unknown paths are 404 from the shared
+   handler.
 2. `authorize` checks `x-relay-auth` against `MAGPIE_RELAY_TOKEN`, or Basic
    `Proxy-Authorization` against `MAGPIE_RELAY_USER`/`MAGPIE_RELAY_PASSWORD`.
    With no credential binding every request is refused (403); wrong token is
@@ -156,19 +160,20 @@ both the WebSocket connect and the handshake.
    WebSocket sends, and queues WebSocket binary messages to the socket writer
    with `writer.ready` backpressure. Close or error tears down both sides.
 
-## 5. Planned subsystems (M3-M7)
+## 5. Subsystem notes (M3-M7)
 
-- M3 pool core: endpoint, pool and binding registries; seven strategies;
-  sticky/session windows; health monitor with `unknown`/`healthy`/`dead`;
-  failover with at most 8 selection attempts; per-endpoint concurrency and
-  whole-request deadlines; pre-egress-only replay.
-- M4 fetch relay and Vercel: `x-relay-target`/`x-relay-path` relay contract,
+- M3 pool core (implemented): endpoint, pool and binding registries; seven
+  strategies; sticky/session windows; health monitor with
+  `unknown`/`healthy`/`dead`; failover with at most 8 selection attempts;
+  per-endpoint concurrency and whole-request deadlines; pre-egress-only replay.
+- M4 fetch relay and Vercel (implemented locally; provider egress disabled and
+  FR-011 still planned): `x-relay-target`/`x-relay-path` relay contract,
   authenticated HEAD health, Vercel deploy (fetch-only capability), and
   explicit failure when a CONNECT pool has no tunnel-capable endpoint.
-- M5 web UI: Dioxus CSR bundle served by axum, login with JWT in an HttpOnly
-  cookie, pools/registry/traffic pages, listeners and bindings pages, embedded
-  assets in the binary.
-- M6 SOCKS5 listener, HTTPS listener with user cert/key, traffic and log
-  detail views.
-- M7 packaging: static x86_64 and aarch64 Linux binaries, checksums,
+- M5 web UI (planned): Dioxus CSR bundle served by axum, login with JWT in an
+  HttpOnly cookie, pools/registry/traffic pages, listeners and bindings pages,
+  embedded assets in the binary.
+- M6 (planned): SOCKS5 listener, HTTPS listener with user cert/key, traffic and
+  log detail views.
+- M7 (planned): packaging; static x86_64 and aarch64 Linux binaries, checksums,
   `cargo install`, docs, systemd unit.

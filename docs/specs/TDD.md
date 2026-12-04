@@ -1,7 +1,7 @@
 # Technical Design Document
 
-Status: design of the mechanisms in M1 and M2, plus the planned designs for
-M3-M7. It records what was chosen, why, and what was rejected. The spec is
+Status: design of the mechanisms in M1-M4, plus the planned designs for M5-M7.
+It records what was chosen, why, and what was rejected. The spec is
 `docs/PLAN.md`; the as-built details are in `LLD.md`.
 
 ## 1. Relay protocol and framing
@@ -9,7 +9,8 @@ M3-M7. It records what was chosen, why, and what was rejected. The spec is
 The relay must carry two different things: raw bytes for CONNECT (TLS from
 magpie cannot be terminated) and ordinary HTTP for absolute-form traffic. They
 are split by vendor capability: a WebSocket tunnel for CONNECT, an HTTP fetch
-relay for plain requests (fetch relay Planned M4).
+relay for plain requests (fetch relay implemented locally in M4; provider egress
+disabled).
 
 Framing after the upgrade:
 
@@ -145,9 +146,9 @@ Alternatives rejected: unbounded drain (a stuck client could block exit);
 immediate abort (drops in-flight requests); `tokio_util::sync::CancellationToken`
 (a dependency for behavior `watch` already provides).
 
-## 8. Planned designs (M3-M7)
+## 8. Designs by milestone (M3-M7)
 
-Pool core (M3): endpoints, pools and bindings as in `docs/PLAN.md` section 4.3;
+Pool core (M3, implemented): endpoints, pools and bindings as in `docs/PLAN.md` section 4.3;
 seven strategies (`round-robin`, `random`, `least-used`, `weighted`, `sticky`,
 `latency`, `session`) over enabled, healthy, capability-matching endpoints;
 bounded selection (at most 8 attempts); fail closed rather than falling back to
@@ -155,7 +156,8 @@ direct; replay only when the request was never sent; a whole-request deadline;
 per-endpoint and per-listener concurrency caps; health statuses `unknown`,
 `healthy`, `dead` with backoff, never flipping `enabled`.
 
-Fetch relay and Vercel (M4): the magpie-style `x-relay-target` /
+Fetch relay and Vercel (M4, implemented locally; provider egress disabled and
+FR-011 still planned): the magpie-style `x-relay-target` /
 `x-relay-path` contract, authenticated `HEAD` health expecting 204, no redirect
 following, hop-by-hop and relay headers stripped, private hosts refused. Vercel
 endpoints are fetch only, and a CONNECT against a pool without a tunnel-capable

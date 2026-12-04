@@ -1,7 +1,7 @@
 # Low-Level Design
 
-Status: code-level design of M1 and M2 as implemented. Planned items are
-M3-M7. Paths are relative to the repository root.
+Status: code-level design of M1-M4 as implemented; provider fetch egress is
+disabled. Planned items are M5-M7. Paths are relative to the repository root.
 
 ## 1. proxy-pool-core
 
@@ -209,7 +209,7 @@ tracing subscriber with `EnvFilter` from `RUST_LOG` (default `info`), and
 
 ### 5.1 Entry and auth
 
-`fetch` requires `GET /tunnel` with `Upgrade: websocket` (404, 405, 426). `authorize` reads `MAGPIE_RELAY_TOKEN`, `MAGPIE_RELAY_USER` and `MAGPIE_RELAY_PASSWORD`, treating non-strings as empty; no configured credential is 403.
+`fetch` routes non-`/tunnel` paths to the shared handler in `workers/fetch-relay/src/index.js`: `HEAD /health` returns 204, `/fetch` serves the fetch relay, and `GET /tunnel` with `Upgrade: websocket` is the tunnel (405 for another method, 426 without the upgrade; unknown paths are 404). `authorize` reads `MAGPIE_RELAY_TOKEN`, `MAGPIE_RELAY_USER` and `MAGPIE_RELAY_PASSWORD`, treating non-strings as empty; no configured credential is 403.
 `x-relay-auth` is compared with `secretEquals`; Basic `Proxy-Authorization` is decoded with `atob`, split at the first colon, and both parts compared, with success requiring Basic to be configured. Failures are 401 with `x-relay-auth: required` or 407 with `Proxy-Authenticate: Basic realm="proxy-pool"`.
 `secretEquals` hashes both values with SHA-256 and XOR-folds the fixed-length digests, which hides the secret length.
 

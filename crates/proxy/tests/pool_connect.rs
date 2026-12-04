@@ -394,6 +394,77 @@ async fn exchange_ping(tunnel: &mut TcpStream) {
     assert_eq!(&echoed, b"ping");
 }
 
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    timeout(WAIT, async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// Sends an absolute-form GET and returns the status and body.
+async fn get_absolute(proxy: SocketAddr, target: SocketAddr) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(proxy).await.expect("connect to proxy");
+    stream
+        .write_all(
+            format!("GET http://{target}/hello HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .expect("send GET");
+    read_response(&mut stream).await
+}
+
+async fn read_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
+    let mut buf = Vec::new();
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let mut chunk = [0u8; 1024];
+        let n = stream.read(&mut chunk).await.expect("read response head");
+        assert!(n > 0, "proxy closed before the response head");
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8(buf[..head_end].to_vec()).expect("ascii response head");
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .expect("status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status code");
+    let content_length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| {
+            value
+                .trim()
+                .parse::<usize>()
+                .expect("numeric content-length")
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + content_length {
+        let mut chunk = [0u8; 1024];
+        let n = stream.read(&mut chunk).await.expect("read response body");
+        assert!(n > 0, "proxy closed before the response body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    (status, buf[head_end..head_end + content_length].to_vec())
+}
+
+fn assert_fetch_unavailable(status: u16, body: &[u8]) {
+    assert_eq!(status, 502, "fetch traffic fails closed");
+    assert_eq!(
+        String::from_utf8_lossy(body),
+        "fetch relay is not available\n",
+        "the fetch relay does not exist until M4"
+    );
+}
+
 #[tokio::test]
 async fn fails_over_to_the_second_endpoint() {
     let echo = start_echo().await;
@@ -434,11 +505,15 @@ async fn all_endpoints_refusing_is_502() {
 
     let (_tunnel, status) = connect(proxy, echo.addr).await;
     assert_eq!(status, 502, "no endpoint could carry the tunnel");
-    assert!(
-        a.attempts() + b.attempts() <= 8,
-        "attempts stay bounded: {} + {}",
+    assert_eq!(
         a.attempts(),
-        b.attempts()
+        2,
+        "each endpoint is tried 1 + max_retries times"
+    );
+    assert_eq!(
+        b.attempts(),
+        2,
+        "each endpoint is tried 1 + max_retries times"
     );
 }
 
@@ -544,17 +619,21 @@ async fn max_concurrent_serializes_tunnels() {
     let (mut first, status) = connect(proxy, echo.addr).await;
     assert_eq!(status, 200);
     exchange_ping(&mut first).await;
-    assert_eq!(worker.tunnels(), 1);
+    wait_until("the first tunnel to be open", || worker.tunnels() == 1).await;
 
-    // The second CONNECT blocks on the single permit, so no second
-    // WebSocket is established while the first tunnel is open.
+    // The second CONNECT blocks on the single permit. Poll the observable
+    // worker state instead of sleeping a fixed time: while the first tunnel is
+    // open no second WebSocket may ever be established.
     let mut second = send_connect(proxy, echo.addr).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        worker.tunnels(),
-        1,
-        "the second tunnel waits for the first permit"
-    );
+    let window = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < window {
+        assert_eq!(
+            worker.tunnels(),
+            1,
+            "a second tunnel must not open while the single permit is held"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     drop(first);
     let status = timeout(WAIT, read_status(&mut second))
@@ -562,6 +641,11 @@ async fn max_concurrent_serializes_tunnels() {
         .expect("the second CONNECT proceeds once the first closes");
     assert_eq!(status, 200);
     exchange_ping(&mut second).await;
+    assert_eq!(
+        worker.tunnels(),
+        2,
+        "the second tunnel opened after release"
+    );
 }
 
 #[tokio::test]
@@ -585,6 +669,75 @@ async fn endpoint_timeout_is_504() {
         "the endpoint timeout bounds the attempts, took {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn one_shared_setup_budget_bounds_all_attempts() {
+    let echo = start_echo().await;
+    let a = start_worker(Mode::SilentHandshake, 204).await;
+    let b = start_worker(Mode::SilentHandshake, 204).await;
+    let mut ep_a = endpoint("ep_a", &a, vec![Capability::Tunnel]);
+    ep_a.timeout_ms = 1000;
+    ep_a.max_retries = 8;
+    let mut ep_b = endpoint("ep_b", &b, vec![Capability::Tunnel]);
+    ep_b.timeout_ms = 1000;
+    ep_b.max_retries = 8;
+    let mut cfg = config(
+        vec![ep_a, ep_b],
+        vec![pool("pool_a", Strategy::RoundRobin, &["ep_a", "ep_b"])],
+        vec![binding(&["pool_a"], false)],
+    );
+    cfg.proxy.connect_timeout_ms = 2500;
+    let proxy = start_proxy(&cfg).await;
+
+    let started = Instant::now();
+    let (_tunnel, status) = connect(proxy, echo.addr).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, 504, "the shared budget is exhausted");
+    // Eight 1 s attempts would take 8 s; the shared 2.5 s budget caps them.
+    assert!(
+        elapsed >= Duration::from_millis(1900),
+        "the budget is actually spent, not skipped: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "attempts share one 2.5 s budget, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn absolute_form_with_a_bound_pool_fails_closed() {
+    let echo = start_echo().await;
+    let worker = start_worker(Mode::Bridge, 204).await;
+    let cfg = config(
+        vec![endpoint("ep_a", &worker, vec![Capability::Tunnel])],
+        vec![pool("pool_a", Strategy::RoundRobin, &["ep_a"])],
+        vec![binding(&["pool_a"], false)],
+    );
+    let proxy = start_proxy(&cfg).await;
+
+    let (status, body) = get_absolute(proxy, echo.addr).await;
+    assert_fetch_unavailable(status, &body);
+    assert_eq!(worker.attempts(), 0, "no tunnel is attempted for fetch");
+    assert_eq!(echo.connections(), 0, "no direct connection is made");
+}
+
+#[tokio::test]
+async fn absolute_form_unbound_with_pools_fails_closed() {
+    let echo = start_echo().await;
+    let worker = start_worker(Mode::Bridge, 204).await;
+    let cfg = config(
+        vec![endpoint("ep_a", &worker, vec![Capability::Tunnel])],
+        vec![pool("pool_a", Strategy::RoundRobin, &["ep_a"])],
+        Vec::new(),
+    );
+    let proxy = start_proxy(&cfg).await;
+
+    let (status, body) = get_absolute(proxy, echo.addr).await;
+    assert_fetch_unavailable(status, &body);
+    assert_eq!(worker.attempts(), 0, "no tunnel is attempted for fetch");
+    assert_eq!(echo.connections(), 0, "no direct connection is made");
 }
 
 #[tokio::test]

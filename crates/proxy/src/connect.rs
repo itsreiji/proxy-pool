@@ -161,8 +161,14 @@ async fn connect_through_pool(
     }
 
     // The whole CONNECT setup shares one connect_timeout_ms budget: a slow
-    // attempt must not restart the clock for the next endpoint.
-    let deadline = Instant::now() + Duration::from_millis(state.cfg.connect_timeout_ms);
+    // attempt must not restart the clock for the next endpoint. An absurd
+    // operator value overflows the deadline and fails closed as a timeout.
+    let Some(deadline) = setup_deadline(
+        Instant::now(),
+        Duration::from_millis(state.cfg.connect_timeout_ms),
+    ) else {
+        return text_response(StatusCode::GATEWAY_TIMEOUT, "gateway timeout\n");
+    };
     let peer = state.peer.to_string();
     let mut tries: HashMap<String, u32> = HashMap::new();
     let mut last_timed_out = false;
@@ -385,13 +391,31 @@ pub fn parse_authority(authority: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+/// The CONNECT setup deadline, or `None` when the budget overflows `Instant`.
+fn setup_deadline(now: Instant, budget: Duration) -> Option<Instant> {
+    now.checked_add(budget)
+}
+
 fn infallible(never: Infallible) -> hyper::Error {
     match never {}
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_authority;
+    use std::time::{Duration, Instant};
+
+    use super::{parse_authority, setup_deadline};
+
+    #[test]
+    fn an_overflowing_setup_budget_is_a_timeout_not_a_panic() {
+        let now = Instant::now();
+        assert!(setup_deadline(now, Duration::from_secs(1)).is_some());
+        assert_eq!(
+            setup_deadline(now, Duration::MAX),
+            None,
+            "an unrepresentable deadline must fall back to a timeout"
+        );
+    }
 
     #[test]
     fn parses_host_and_port() {

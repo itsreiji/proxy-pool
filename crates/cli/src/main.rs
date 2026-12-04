@@ -5,6 +5,7 @@ mod run;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use proxy_pool_cli::deploy;
 use proxy_pool_core::config::Config;
 use tracing_subscriber::EnvFilter;
 
@@ -34,6 +35,7 @@ enum Command {
     Init(init::Args),
     Run(run::Args),
     Check(check::Args),
+    Deploy(deploy::Args),
 }
 
 fn main() -> std::process::ExitCode {
@@ -47,6 +49,9 @@ fn main() -> std::process::ExitCode {
         Command::Init(args) => init::run(args),
         Command::Run(args) => run::run(args),
         Command::Check(args) => check::run(args),
+        Command::Deploy(args) => {
+            deploy::run(args).map_err(|error| Error::Message(error.to_string()))
+        }
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

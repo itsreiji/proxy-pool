@@ -1,4 +1,7 @@
-use std::{fs, process::Command};
+use std::{
+    fs,
+    process::{Command, Stdio},
+};
 
 fn proxy_pool() -> Command {
     Command::new(env!("CARGO_BIN_EXE_proxy-pool"))
@@ -228,6 +231,115 @@ fn check_rejects_broken_config() {
     assert!(
         stderr.contains(&path.display().to_string()) || stderr.contains("parse"),
         "stderr does not mention the path or the error: {stderr}"
+    );
+}
+
+#[test]
+fn deploy_vercel_help_lists_required_flags_and_no_token_argument() {
+    let output = proxy_pool()
+        .args(["deploy", "vercel", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "help failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in ["--project", "--origin", "--config"] {
+        assert!(stdout.contains(flag), "missing {flag} in: {stdout}");
+    }
+    assert!(
+        !stdout.contains("--token <"),
+        "the provider token must not be accepted on argv: {stdout}"
+    );
+}
+
+#[test]
+fn deploy_vercel_rejects_a_non_https_origin_before_reading_a_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let output = proxy_pool()
+        .env_remove("VERCEL_TOKEN")
+        .stdin(Stdio::null())
+        .args(["deploy", "vercel", "--config"])
+        .arg(&path)
+        .args(["--project", "demo", "--origin", "http://api.example"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("origin") || stderr.contains("https"),
+        "stderr does not report the origin: {stderr}"
+    );
+    assert!(
+        !stderr.contains("token"),
+        "origin validation must happen before token input: {stderr}"
+    );
+}
+
+#[test]
+fn deploy_vercel_without_a_provider_token_fails_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let output = proxy_pool()
+        .env_remove("VERCEL_TOKEN")
+        .stdin(Stdio::null())
+        .args(["deploy", "vercel", "--config"])
+        .arg(&path)
+        .args(["--project", "demo", "--origin", "https://api.example"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("VERCEL_TOKEN") || stderr.contains("access token"),
+        "stderr does not explain the missing token: {stderr}"
+    );
+}
+
+#[test]
+fn deploy_vercel_reads_the_token_from_stdin_without_echoing_it() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.toml");
+    let token = "synthetic-provider-token-value";
+
+    let mut child = proxy_pool()
+        .env_remove("VERCEL_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(["deploy", "vercel", "--config"])
+        .arg(&path)
+        .args(["--project", "demo", "--origin", "https://api.example"])
+        .arg("--token-stdin")
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{token}\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(token) && !stderr.contains(token),
+        "the provider token must never be printed"
+    );
+    assert!(
+        stderr.contains("cannot read") || stderr.contains("registration"),
+        "the run stops at the missing config before any provider call: {stderr}"
     );
 }
 

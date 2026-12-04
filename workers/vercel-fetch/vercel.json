@@ -1,0 +1,15 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "routes": [
+    {
+      "src": "/fetch",
+      "dest": "/api/relay",
+      "transforms": [{ "type": "request.path", "op": "set", "args": "/fetch" }]
+    },
+    {
+      "src": "/health",
+      "dest": "/api/relay",
+      "transforms": [{ "type": "request.path", "op": "set", "args": "/health" }]
+    }
+  ]
+}

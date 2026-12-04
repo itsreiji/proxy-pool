@@ -68,6 +68,18 @@ fn roots() -> rustls::RootCertStore {
     roots
 }
 
+fn client(endpoint: &EndpointConfig, timeout: Duration) -> FetchClient {
+    FetchClient::with_root_store(endpoint, timeout, roots()).unwrap()
+}
+
+fn client_with_roots(
+    endpoint: &EndpointConfig,
+    timeout: Duration,
+    roots: rustls::RootCertStore,
+) -> FetchClient {
+    FetchClient::with_root_store(endpoint, timeout, roots).unwrap()
+}
+
 type ResponseBody = UnsyncBoxBody<Bytes, Box<dyn StdError + Send + Sync>>;
 
 fn boxed<B>(body: B) -> ResponseBody
@@ -130,15 +142,23 @@ where
 }
 
 /// Raw HTTPS server used to observe connection release. It reads one request
-/// head, optionally writes a canned response, then reports whether the peer
-/// closed the connection.
+/// head, applies `reply`, then reports whether the peer closed the connection.
 struct RawServer {
     url: String,
     head_seen: oneshot::Receiver<()>,
     task: JoinHandle<bool>,
 }
 
-async fn raw_server(response: Option<Vec<u8>>) -> RawServer {
+enum RawReply {
+    /// Keep the connection open until the peer closes it.
+    Hold,
+    /// Drop the connection immediately after the request head.
+    Close,
+    /// Write a canned response, then wait for the peer to close.
+    Response(Vec<u8>),
+}
+
+async fn raw_server(reply: RawReply) -> RawServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(server_tls()));
@@ -158,11 +178,15 @@ async fn raw_server(response: Option<Vec<u8>>) -> RawServer {
             }
         }
         let _ = head_seen_tx.send(());
-        if let Some(response) = response {
-            if stream.write_all(&response).await.is_err() {
-                return false;
+        match reply {
+            RawReply::Hold => {}
+            RawReply::Close => return true,
+            RawReply::Response(response) => {
+                if stream.write_all(&response).await.is_err() {
+                    return false;
+                }
+                let _ = stream.flush().await;
             }
-            let _ = stream.flush().await;
         }
         loop {
             match stream.read(&mut chunk).await {
@@ -238,7 +262,7 @@ async fn invalid_requests_are_rejected_before_dispatch_without_polling_body() {
         ),
     ];
     for (endpoint, method, target, headers) in cases {
-        let client = FetchClient::with_root_store(&endpoint, WAIT, roots());
+        let client = client(&endpoint, WAIT);
         let error = send_error(
             client
                 .send(FetchRequest::new(method, target, headers, UnpolledBody))
@@ -321,7 +345,7 @@ async fn streams_upload_and_passes_origin_redirect_through() {
     })
     .await;
 
-    let client = FetchClient::with_root_store(&endpoint(relay), WAIT, roots());
+    let client = client(&endpoint(relay), WAIT);
     let (upload_tx, upload_rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(2);
     upload_tx
         .send(Ok(Frame::data(Bytes::from_static(b"chunk-one"))))
@@ -439,7 +463,7 @@ async fn basic_auth_is_injected_without_forwarding_caller_credentials() {
         user: "fixture".into(),
         pass: "synthetic".into(),
     };
-    let client = FetchClient::with_root_store(&endpoint, WAIT, roots());
+    let client = client(&endpoint, WAIT);
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::PROXY_AUTHORIZATION,
@@ -479,7 +503,7 @@ async fn head_is_forwarded_as_an_origin_request() {
         }
     })
     .await;
-    let client = FetchClient::with_root_store(&endpoint(relay), WAIT, roots());
+    let client = client(&endpoint(relay), WAIT);
     let mut response = client
         .send(FetchRequest::new(
             Method::HEAD,
@@ -513,8 +537,7 @@ async fn wrong_trust_root_rejects_before_http_or_credentials() {
         }
     })
     .await;
-    let client =
-        FetchClient::with_root_store(&endpoint(relay), WAIT, rustls::RootCertStore::empty());
+    let client = client_with_roots(&endpoint(relay), WAIT, rustls::RootCertStore::empty());
     let error = send_error(
         client
             .send(FetchRequest::new(
@@ -541,11 +564,7 @@ async fn connection_refusal_is_a_typed_pre_dispatch_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let client = FetchClient::with_root_store(
-        &endpoint(format!("https://127.0.0.1:{port}")),
-        WAIT,
-        roots(),
-    );
+    let client = client(&endpoint(format!("https://127.0.0.1:{port}")), WAIT);
     let error = send_error(
         client
             .send(FetchRequest::new(
@@ -568,8 +587,8 @@ async fn post_dispatch_disconnect_is_terminal_even_for_get() {
         url,
         head_seen,
         task,
-    } = raw_server(None).await;
-    let client = FetchClient::with_root_store(&endpoint(url), WAIT, roots());
+    } = raw_server(RawReply::Close).await;
+    let client = client(&endpoint(url), WAIT);
     let send = tokio::spawn(async move {
         client
             .send(FetchRequest::new(
@@ -606,7 +625,7 @@ async fn reserved_relay_fault_classes_are_never_passed_as_origin_statuses() {
                 .unwrap()
         })
         .await;
-        let client = FetchClient::with_root_store(&endpoint(relay), WAIT, roots());
+        let client = client(&endpoint(relay), WAIT);
         let error = send_error(
             client
                 .send(FetchRequest::new(
@@ -637,10 +656,9 @@ async fn deadline_bounds_slow_setup_before_dispatch() {
         let mut chunk = [0u8; 1024];
         while stream.read(&mut chunk).await.is_ok_and(|read| read > 0) {}
     });
-    let client = FetchClient::with_root_store(
+    let client = client(
         &endpoint(format!("https://127.0.0.1:{port}")),
         Duration::from_secs(1),
-        roots(),
     );
     let send = tokio::spawn(async move {
         client
@@ -673,7 +691,7 @@ async fn deadline_bounds_stalled_upload_after_dispatch() {
         }
     })
     .await;
-    let client = FetchClient::with_root_store(&endpoint(relay), Duration::from_secs(1), roots());
+    let client = client(&endpoint(relay), Duration::from_secs(1));
     let (upload_tx, upload_rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(1);
     let body = StreamBody::new(stream::unfold(upload_rx, |mut rx| async move {
         rx.recv().await.map(|frame| (frame, rx))
@@ -710,7 +728,7 @@ async fn deadline_bounds_delayed_response_headers() {
         }
     })
     .await;
-    let client = FetchClient::with_root_store(&endpoint(relay), Duration::from_secs(1), roots());
+    let client = client(&endpoint(relay), Duration::from_secs(1));
     let send = tokio::spawn(async move {
         client
             .send(FetchRequest::new(
@@ -748,7 +766,7 @@ async fn deadline_terminates_stalled_response_body_without_polling() {
         .send(Ok(Frame::data(Bytes::from_static(b"first"))))
         .await
         .unwrap();
-    let client = FetchClient::with_root_store(&endpoint(relay), Duration::from_secs(1), roots());
+    let client = client(&endpoint(relay), Duration::from_secs(1));
     let mut response = client
         .send(FetchRequest::new(
             Method::GET,
@@ -799,7 +817,7 @@ async fn deadline_does_not_reset_for_trickled_response_data() {
         .send(Ok(Frame::data(Bytes::from_static(b"chunk-one"))))
         .await
         .unwrap();
-    let client = FetchClient::with_root_store(&endpoint(relay), Duration::from_secs(1), roots());
+    let client = client(&endpoint(relay), Duration::from_secs(2));
     let mut response = client
         .send(FetchRequest::new(
             Method::GET,
@@ -823,6 +841,9 @@ async fn deadline_does_not_reset_for_trickled_response_data() {
 
     // Trickle: data arriving mid-deadline is delivered, but the absolute
     // deadline still ends the stream instead of being renewed by each chunk.
+    // This case keeps real time with wide margins: pausing the clock makes
+    // tokio auto-advance to the deadline whenever the runtime goes idle, which
+    // is exactly the race the other paused tests carefully avoid.
     tokio::time::sleep(Duration::from_millis(300)).await;
     body_tx
         .send(Ok(Frame::data(Bytes::from_static(b"chunk-two"))))
@@ -841,8 +862,15 @@ async fn deadline_does_not_reset_for_trickled_response_data() {
         "data arriving before the deadline is still delivered"
     );
 
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    let frame = timeout(WAIT, response.body.frame()).await.unwrap();
+    // The chunk arrived around 300ms; the original 2s deadline is still the
+    // one that ends the stream, not a renewed 300ms + 2s. The bounded poll
+    // below is what makes this non-vacuous: a renewed deadline would still be
+    // pending inside the window and fail the expect, while the original
+    // deadline has already aborted the exchange.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let frame = timeout(Duration::from_millis(250), response.body.frame())
+        .await
+        .expect("the deadline must not be renewed by the trickled chunk");
     assert!(
         !matches!(frame, Some(Ok(_))),
         "the deadline is absolute across trickled chunks: {frame:?}"
@@ -853,11 +881,11 @@ async fn deadline_does_not_reset_for_trickled_response_data() {
 
 #[tokio::test]
 async fn dropping_response_body_releases_the_connection() {
-    let RawServer { url, task, .. } = raw_server(Some(
+    let RawServer { url, task, .. } = raw_server(RawReply::Response(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n".to_vec(),
     ))
     .await;
-    let client = FetchClient::with_root_store(&endpoint(url), WAIT, roots());
+    let client = client(&endpoint(url), WAIT);
     let mut response = client
         .send(FetchRequest::new(
             Method::GET,
@@ -891,8 +919,8 @@ async fn cancelling_dispatch_before_headers_releases_the_connection() {
         url,
         head_seen,
         task,
-    } = raw_server(None).await;
-    let client = FetchClient::with_root_store(&endpoint(url), WAIT, roots());
+    } = raw_server(RawReply::Hold).await;
+    let client = client(&endpoint(url), WAIT);
     let send = tokio::spawn(async move {
         client
             .send(FetchRequest::new(

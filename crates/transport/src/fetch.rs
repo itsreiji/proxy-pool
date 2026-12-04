@@ -124,7 +124,7 @@ pub struct FetchClient {
 }
 
 impl FetchClient {
-    pub fn new(endpoint: &EndpointConfig, timeout: Duration) -> Self {
+    pub fn new(endpoint: &EndpointConfig, timeout: Duration) -> Result<Self, Error> {
         Self::with_root_store(endpoint, timeout, default_root_store())
     }
 
@@ -134,12 +134,12 @@ impl FetchClient {
         endpoint: &EndpointConfig,
         timeout: Duration,
         roots: rustls::RootCertStore,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        Ok(Self {
             endpoint: endpoint.clone(),
             timeout,
-            tls: tls_connector(roots),
-        }
+            tls: tls_connector(roots)?,
+        })
     }
 
     /// Dispatch one request and return as soon as the origin response headers
@@ -345,15 +345,15 @@ fn default_root_store() -> rustls::RootCertStore {
     roots
 }
 
-fn tls_connector(roots: rustls::RootCertStore) -> TlsConnector {
+fn tls_connector(roots: rustls::RootCertStore) -> Result<TlsConnector, Error> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("ring supports configured TLS protocol versions");
-    TlsConnector::from(Arc::new(
+        .map_err(|_| Error::Handshake("TLS configuration failed".into()))?;
+    Ok(TlsConnector::from(Arc::new(
         builder.with_root_certificates(roots).with_no_client_auth(),
-    ))
+    )))
 }
 
 fn inject_auth(headers: &mut HeaderMap, auth: &EndpointAuth) -> Result<(), Error> {

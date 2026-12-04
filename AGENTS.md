@@ -16,6 +16,14 @@ Implementation plans live in `docs/superpowers/plans/`. The project spec is
 `docs/PLAN.md`. Work milestone by milestone; each plan produces working,
 tested software on its own.
 
+## Specifications
+
+The document suite lives in `docs/specs/`: BRD, PRD, SRS, SAD, HLD, LLD, TDD,
+DDD, API-SPEC, UI-UX-SPEC, TEST-PLAN, DEPLOYMENT-PLAN, OPERATIONS-RUNBOOK and
+DRP. Read the one that matches the work before changing behavior. When a
+document and the code disagree, the code and its tests are ground truth and
+the document gets fixed in the same change.
+
 ## Code standards
 
 - Rust 2024, no `unsafe`.

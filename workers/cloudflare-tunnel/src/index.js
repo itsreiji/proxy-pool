@@ -10,6 +10,14 @@ const decoder = new TextDecoder();
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      if (request.method !== "HEAD") {
+        return new Response("method not allowed", { status: 405 });
+      }
+      const denied = await authorize(request, env);
+      if (denied) return denied;
+      return new Response(null, { status: 204 });
+    }
     if (url.pathname !== "/tunnel") {
       return new Response("not found", { status: 404 });
     }

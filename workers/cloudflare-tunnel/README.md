@@ -25,7 +25,15 @@ time and are never logged or echoed.
 
 ## Protocol
 
-Only `GET /tunnel` with `Upgrade: websocket` is accepted (404/405/426 otherwise).
+| Route | Method | Auth | Success |
+| --- | --- | --- | --- |
+| `/tunnel` | `GET` with `Upgrade: websocket` | required | `101` upgrade |
+| `/health` | `HEAD` | required | `204`, empty body |
+
+Every other request is 404 (unknown path), 405 (wrong method) or 426 (missing
+upgrade). `HEAD /health` goes through the same credential check as `/tunnel`, so
+it answers 401/407 on bad credentials and 403 when the Worker has none
+configured.
 
 | Direction | Frame | Payload |
 | --- | --- | --- |

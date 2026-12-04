@@ -108,6 +108,66 @@ test("basic auth: wrong password 407, correct password upgrades", async () => {
   client.close();
 });
 
+function health(env, headers = {}, method = "HEAD") {
+  return worker.fetch(makeRequest({ method, path: "/health", headers }), env);
+}
+
+test("HEAD /health: token auth is 204 with an empty body", async () => {
+  const response = await health(makeEnv({ token: "test-token" }), {
+    "x-relay-auth": "test-token",
+  });
+  assert.equal(response.status, 204);
+  assert.equal(response.body, null);
+});
+
+test("HEAD /health: basic auth is 204", async () => {
+  const response = await health(makeEnv({ user: "relay", password: "secret" }), {
+    "Proxy-Authorization": `Basic ${btoa("relay:secret")}`,
+  });
+  assert.equal(response.status, 204);
+});
+
+test("HEAD /health: wrong token is 401", async () => {
+  const response = await health(makeEnv({ token: "test-token" }), {
+    "x-relay-auth": "wrong-token",
+  });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("x-relay-auth"), "required");
+});
+
+test("HEAD /health: wrong basic password is 407", async () => {
+  const response = await health(makeEnv({ user: "relay", password: "secret" }), {
+    "Proxy-Authorization": `Basic ${btoa("relay:wrong")}`,
+  });
+  assert.equal(response.status, 407);
+  assert.equal(response.headers.get("Proxy-Authenticate"), 'Basic realm="proxy-pool"');
+});
+
+test("HEAD /health: no configured credential is 403", async () => {
+  const response = await health(makeEnv({}));
+  assert.equal(response.status, 403);
+});
+
+test("POST /health is 405", async () => {
+  const response = await health(
+    makeEnv({ token: "test-token" }),
+    { "x-relay-auth": "test-token" },
+    "POST",
+  );
+  assert.equal(response.status, 405);
+});
+
+test("HEAD /tunnel keeps its method check", async () => {
+  const response = await worker.fetch(
+    makeRequest({
+      method: "HEAD",
+      headers: { Upgrade: "websocket", "x-relay-auth": "test-token" },
+    }),
+    makeEnv({ token: "test-token" }),
+  );
+  assert.equal(response.status, 405);
+});
+
 test("handshake version mismatch is reported and connects nothing", async () => {
   const echo = await startEcho();
   try {

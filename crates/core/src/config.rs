@@ -1,6 +1,8 @@
 use std::{
+    env, fs,
+    io::Write,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,100 @@ impl Config {
         }
         Ok(())
     }
+
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        let text = fs::read_to_string(path)?;
+        warn_if_permissive(path);
+        let cfg: Self = toml::from_str(&text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            create_private_dir(parent)?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        let tmp = tmp_path(path);
+        write_private_file(&tmp, text.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn default_path() -> Result<PathBuf, Error> {
+        config_path_from(
+            env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).as_deref(),
+            env::var_os("HOME").map(PathBuf::from).as_deref(),
+        )
+        .ok_or_else(|| Error::Invalid("neither XDG_CONFIG_HOME nor HOME is set".into()))
+    }
+}
+
+pub fn config_path_from(xdg: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    xdg.map(|d| d.join("proxy-pool/config.toml"))
+        .or_else(|| home.map(|h| h.join(".config/proxy-pool/config.toml")))
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+#[cfg(unix)]
+fn warn_if_permissive(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format_args!("{mode:04o}"),
+                "config file is readable by other users; expected 0600"
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_permissive(_path: &Path) {}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]

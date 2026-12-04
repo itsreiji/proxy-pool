@@ -4,7 +4,7 @@
 | --- | --- |
 | Document | Product Requirement Document |
 | Product | proxy-pool |
-| Status | Describes implemented M1-M3 behavior and planned M4-M7 scope |
+| Status | Describes implemented M1-M4 behavior and planned M5-M7 scope; provider fetch egress remains gated |
 | Product spec | `docs/PLAN.md` (sections referenced per item) |
 | UI direction | `DESIGN.md` |
 
@@ -38,7 +38,7 @@ magpie's official binary is the intended proxy client. The browser UI is for adm
 | M1 Foundation | Workspace crates core, proxy, transport, cli; config schema 1 load/save (0600, atomic); Argon2id hashing; HTTP proxy absolute-form and direct CONNECT; CLI init, run, check | Implemented M1 |
 | M2 Cloudflare tunnel | Worker template in `workers/cloudflare-tunnel`; WS tunnel; versioned handshake; CONNECT through one Worker | Implemented M2 |
 | M3 Pool core | Endpoints, pools, bindings; all seven strategies; health monitor; failover; per-endpoint concurrency; timeouts | Implemented M3 |
-| M4 Fetch relay and Vercel | `x-relay-target` / `x-relay-path` protocol; Vercel deploy; capability gating | Planned M4 |
+| M4 Fetch relay and Vercel | `x-relay-target` / `x-relay-path` protocol; Vercel deploy; capability gating | Implemented locally M4; provider fetch egress disabled |
 | M5 Web UI | Dioxus setup; login and JWT; pools page with traffic card and registry; deploy, test, and manage dialogs; listeners and bindings pages; embedded bundle | Planned M5 |
 | M6 SOCKS5, HTTPS, detail | SOCKS5 listener; HTTPS listener; traffic and log detail | Planned M6 |
 | M7 Packaging | Static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd unit | Planned M7 |
@@ -87,13 +87,14 @@ The config surface in schema 1 is `[web]`, `[proxy]`, `[relay]`, and the `[[endp
 - With `[[pools]]` configured, CONNECT is routed by binding: the client resolves to a pool, the pool selects one healthy tunnel-capable endpoint by its strategy, and the whole setup shares one `connect_timeout_ms` budget across at most 8 attempts. A missing, disabled, or unusable pool fails closed with 502; it never becomes a direct connection unless the binding sets `allow_legacy_fallback = true`.
 - Failures return 502 for an unreachable upstream or relay error, 504 for a timeout.
 - On success the proxy answers 200 and copies raw bytes both ways, logging byte counts when the tunnel closes.
-- Absolute-form HTTP requests are forwarded directly today, with hop-by-hop and proxy headers stripped. An https absolute-form URI is accepted but has no TLS connector, so it fails upstream. When a pool binding is in effect they fail closed with 502 because the fetch relay arrives in M4.
+- Absolute-form requests on the legacy path are forwarded directly, with hop-by-hop and proxy headers stripped. An `https` absolute-form URI is accepted there but has no TLS connector, so it fails upstream. With a pool binding, an explicit HTTPS request is carried by an eligible fetch member for an exactly approved origin; an HTTP target is 502 with zero egress (no rewrite or direct fallback), and an unbound client is 502. The fetch deadline is anchored at admission and a dispatched request is never replayed.
 - Anything else gets 400 with "absolute-form request required".
 
 ### 4.6 Relay
 
 - `[relay]` holds enabled, URL, token or username/password, and `timeout_ms` (default 10000, minimum 1000).
-- The Worker accepts only `GET /tunnel` with a WebSocket upgrade, checks the credential before upgrading, and is never an open relay. It also answers authenticated `HEAD /health` with 204 and an empty body; any other method on `/health` is 405.
+- The Cloudflare Worker accepts `GET /tunnel` with a WebSocket upgrade, checks the credential before upgrading, and is never an open relay. It also serves authenticated `HEAD /health` and `/fetch` through the shared handler; the Vercel adapter serves only health and fetch.
+- `proxy-pool deploy vercel` deploys and verifies the Vercel fetch adapter, then registers a fetch-only endpoint. It prints the endpoint id/name/URL and `fetch only`; it never creates a pool or binding and never changes deployment protection.
 - The client sends a binary JSON handshake (version, host, port, nonce; at most 4096 bytes); the Worker enforces a 5 second handshake budget and the client waits up to `relay.timeout_ms`. The Worker replies with a text JSON `{"ok":true}` or an error code: version, handshake, target, or connect.
 - After `ok`, binary frames carry raw tunnel bytes both ways. See `docs/relay.md`.
 
@@ -113,14 +114,14 @@ The config surface in schema 1 is `[web]`, `[proxy]`, `[relay]`, and the `[[endp
 - Wrong proxy credentials get 407; correct ones proceed.
 - No credential appears in `check` output or logs.
 - M3: a bound pool with no healthy endpoint fails closed with an explicit error, never direct.
-- M4: a Vercel endpoint is fetch only, and a CONNECT that needs a tunnel skips it.
+- M4: a Vercel endpoint is fetch only, and a CONNECT that needs a tunnel skips it. Local fetch dispatch is tested for approved HTTPS origins with an admission-anchored deadline and no replay. Provider fetch egress remains disabled, so a live provider request is not an acceptance result yet.
 - M5: login, pools, endpoints, listeners, and bindings are usable in a browser, each with empty, loading, and error states.
 - M6: SOCKS5 and HTTPS listeners pass the same auth and routing checks as HTTP.
 - M7: a release binary runs on Linux x86_64 and aarch64 and serves the UI from the single file.
 
 ## 7. Release plan
 
-Milestones ship in dependency order. M1-M3 are complete in the repository. M4 (fetch relay and Vercel) is next; M5 (UI) depends on M3; M6 (listeners and detail views) depends on M3; M7 packages the result. Each milestone leaves a working binary with its tests green. No release dates are committed in this document; implementation plans live under `docs/superpowers/plans/`.
+Milestones ship in dependency order. M1-M3 are complete in the repository. M4 (fetch relay and Vercel) is implemented locally, with provider fetch egress still disabled by the safety gate; M5 (UI) depends on M3; M6 (listeners and detail views) depends on M3; M7 packages the result. Each milestone leaves a working binary with its tests green. No release dates are committed in this document; implementation plans live under `docs/superpowers/plans/`.
 
 ## 8. References
 

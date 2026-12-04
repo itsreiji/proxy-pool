@@ -1,6 +1,6 @@
 # Operations runbook
 
-Day-2 operations for the person running proxy-pool. Today (M1-M3) it is an HTTP proxy with an optional Cloudflare WS relay and a pool of relay endpoints. The web UI (M5), SOCKS5 and HTTPS listeners (M6) and traffic inspection (M6) are Planned where noted.
+Day-2 operations for the person running proxy-pool. Today (M1-M4) it is an HTTP proxy with an optional Cloudflare WS tunnel, a pool of relay endpoints, an explicit HTTPS fetch relay (provider egress disabled) and a mock-tested `deploy vercel` command. The web UI (M5), SOCKS5 and HTTPS listeners (M6) and traffic inspection (M6) are Planned where noted.
 
 ## Start, stop, restart
 
@@ -39,6 +39,25 @@ Read it as: the config parsed; which listeners the config enables; how many pool
 - `https` and `socks5` lines appear when enabled in config, but `run` starts only the HTTP listener; those listeners are Planned (M6).
 - A `proxy-pool status` command is listed in `docs/PLAN.md` but is not implemented.
 
+## Deploying a Vercel fetch endpoint (M4)
+
+`proxy-pool deploy vercel` packages the Vercel adapter, deploys it, verifies it and registers a fetch-only local endpoint. It needs an existing config (`proxy-pool init` first) and a Vercel access token:
+
+```sh
+export VERCEL_TOKEN=...      # or pipe the token and pass --token-stdin
+proxy-pool deploy vercel --project demo --origin https://api.example
+```
+
+- `--origin` repeats for each exact allowed HTTPS origin. The same list is stored on the local endpoint and upserted to the deployment as `MAGPIE_RELAY_ALLOWED_ORIGINS`.
+- The token is read once from `VERCEL_TOKEN` or stdin, never from argv, and is not saved.
+- Success prints `endpoint <id> (<name>) at <url>` and `fetch only`. It creates no pool or binding, so add the endpoint to a pool and binding before traffic can use it.
+- A repeated run reuses the endpoint id and the stored relay credential and updates the endpoint in place.
+- Protection is never changed. A protected deployment redirects; the command reports that, forwards no credential and registers nothing.
+- If the deployment becomes ready but the config save fails, the remote deployment may exist while nothing was registered locally. The error names the deployment id and leaves the config untouched; fix the path and re-run, which upserts by endpoint name.
+- If readiness or health times out, the deployment may exist remotely but is not registered locally. Check the Vercel dashboard before retrying.
+
+Provider fetch egress is disabled: the deployment answers a fetch with `502 x-relay-error: safety-unavailable`, and the local proxy reports it as `502 bad gateway`. Do not treat a health `204` or a successful deploy as usable fetch.
+
 ## Logs
 
 Logs go to stderr through `tracing`. The filter comes from `RUST_LOG` and defaults to `info`.
@@ -74,16 +93,18 @@ Relay credentials:
 4. Update `[relay]` in the config to the same value.
 5. Start the proxy, run `check`, and confirm one CONNECT succeeds.
 
+Vercel fetch endpoint credentials: the token is stored in the local `[[endpoints]] auth` and in the deployment's `MAGPIE_RELAY_TOKEN`. To rotate, set the new value in the local endpoint, then re-run `proxy-pool deploy vercel` with the same project and origins: it reuses the endpoint id, upserts the new token to the deployment and re-registers the endpoint after health verification. Until provider egress is enabled, a fetch still cannot succeed; health only proves the credential.
+
 ## Reading 407, 502 and 504
 
 | Status | Meaning | Where it comes from |
 | --- | --- | --- |
 | 407 | Proxy authentication required | Missing or wrong `Proxy-Authorization`; the reply carries `Proxy-Authenticate: Basic realm="proxy-pool"` |
-| 502 | Bad gateway | Upstream refused or unreachable; the relay refused the tunnel (auth, target, connect) |
-| 504 | Gateway timeout | Connect or relay setup exceeded the timeout (default 10s; with a relay, the smaller of `timeout_ms` and `connect_timeout_ms`) |
-| 400 | Bad request | Malformed CONNECT authority, or an origin-form request sent to a proxy |
+| 502 | Bad gateway | Direct upstream refused or unreachable; the tunnel relay refused (auth, target, connect); or a fetch had no eligible member, a bound HTTP target, disabled provider egress (`x-relay-error: safety-unavailable`, reported to the client as `bad gateway`), or an upstream/relay fault |
+| 504 | Gateway timeout | Connect/setup or the fetch request deadline expired (default connect 10s; a fetch deadline is anchored at admission to the first endpoint's `timeout_ms`, default 20s) |
+| 400 | Bad request | Malformed CONNECT authority; origin-form request sent to a proxy; unsupported URI scheme; invalid fetch destination or method |
 
-407 is about the client's credentials to proxy-pool. 502 and 504 are about proxy-pool's path to the target or relay. Debug logs name the host and port, never the credential. Under a pool binding, the 502 body says which layer failed: `no usable pool for this client`, `no tunnel-capable endpoint in pool`, or `fetch relay is not available`.
+407 is about the client's credentials to proxy-pool. 502 and 504 are about proxy-pool's path to the target or relay. Debug logs name the host and port, never the credential. Under a pool binding, the 502 body says which layer failed: `no usable pool for this client`, `no tunnel-capable endpoint in pool`, or `fetch relay is not available`; a relay-side fetch fault is `bad gateway` with the sanitized class only in the debug log.
 
 ## Common failures
 
@@ -99,9 +120,29 @@ Symptom: CONNECT returns 502 with `no usable pool for this client`; the debug lo
 
 Symptom: CONNECT returns 502 with `no tunnel-capable endpoint in pool`. Causes: the pool has no members, every member or endpoint is disabled, every endpoint is fetch-only (Vercel), or the health monitor marked them all `dead`. Check capabilities, `enabled` flags and the health lines in the debug log.
 
+### Fetch relay is not available
+
+Symptom: an HTTPS absolute-form request returns 502 `fetch relay is not available`. Causes: the client resolves `Unbound`, the pool has no enabled healthy member with the `fetch` capability, or the target origin is not in that endpoint's `allowed_origins`. An HTTP target returns the same status by decision. Check the binding, capabilities, health and both origin lists (local and relay). A Vercel endpoint is fetch-only and never helps CONNECT.
+
+### Fetch provider egress unavailable
+
+Symptom: 502 `bad gateway`; the debug log names a relay failure such as `safety-unavailable`. Production fetch egress is disabled until a provider connector passes the connection-time safety gate. There is no environment or header opt-in, and a health `204` does not mean fetch works.
+
+### Protected Vercel deployment
+
+Symptom: the deploy fails with `deployment ... is protected or redirected`. The command does not change protection and forwarded no credential. Use an unprotected project or make a separate owner decision; do not disable SSO as part of a deploy.
+
+### Vercel deploy readiness or health failure
+
+Symptom: `did not become ready before the deadline` or a health-check error. The remote deployment may exist while nothing was registered locally. Check the Vercel dashboard, fix the cause, and re-run; the endpoint is upserted by name.
+
+### Local registration failed after a Vercel deploy
+
+Symptom: `remote deployment ... was verified but local registration failed`. The config file is untouched. Fix the path or permission problem and re-run. The command reuses the endpoint name and stored credential instead of creating a duplicate.
+
 ### Endpoint timeout
 
-Symptom: CONNECT returns 504 `gateway timeout`, or takes up to `connect_timeout_ms`. The whole CONNECT setup shares one `connect_timeout_ms` budget, and each attempt is capped by the endpoint `timeout_ms`; a slow or silent Worker is recorded as a failure and the next member is tried. Check the Worker URL, the Worker logs and the health probe result. A tunnel that was already confirmed is never replayed.
+Symptom: CONNECT or fetch returns 504 `gateway timeout`, or takes up to the configured budget. The whole CONNECT setup shares one `connect_timeout_ms` budget, and each attempt is capped by the endpoint `timeout_ms`; a slow or silent Worker is recorded as a failure and the next member is tried. A fetch has one absolute deadline anchored at admission to the first attempted endpoint's `timeout_ms`: permit wait, setup, headers and body reads all count, a later endpoint with a larger timeout cannot extend it, and a request that was dispatched is never replayed. Check the Worker URL, the Worker logs and the health probe result.
 
 ### Pool health statuses
 

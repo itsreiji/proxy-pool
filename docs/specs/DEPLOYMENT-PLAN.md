@@ -1,13 +1,13 @@
 # Deployment plan
 
-Scope: how proxy-pool is built and deployed today (M1, M2) and what release packaging will add (M7). No release has been cut yet. Items marked Planned are not in the repo yet.
+Scope: how proxy-pool is built and deployed today (M1-M4) and what release packaging will add (M7). No release has been cut yet. Items marked Planned are not in the repo yet.
 
 ## Artifacts
 
 - `proxy-pool`: the single Rust binary, built from `proxy-pool-cli` (`crates/cli`).
 - `proxy-pool-cloudflare-tunnel`: the Worker in `workers/cloudflare-tunnel/`, deployed separately with wrangler.
 - Web UI bundle: Planned (M5), embedded in the binary so a release stays one file.
-- Vercel relay: Planned (M4).
+- Vercel fetch adapter: `workers/vercel-fetch/`, packaged and deployed by `proxy-pool deploy vercel`; fetch-only, with provider egress disabled.
 
 ## Build
 
@@ -40,9 +40,28 @@ npx wrangler secret put MAGPIE_RELAY_TOKEN   # or the two Basic secrets
 
 `wrangler.toml` holds the Worker name, entry point and compatibility date. Secrets are set with wrangler, never committed. Configure exactly one auth form: `MAGPIE_RELAY_TOKEN`, or `MAGPIE_RELAY_USER` + `MAGPIE_RELAY_PASSWORD`. With no credential binding the Worker refuses everything with 403; it is never an open relay. Redeploying the script does not change secrets.
 
-## Vercel deployment (M4, Planned)
+## Vercel fetch deployment (M4)
 
-Planned per `docs/PLAN.md` sections 2.4 and 6.5: access token and project name, token never stored, an existing project reused, the relay env var upserted, SSO protection disabled. Vercel endpoints are fetch-only because serverless functions cannot do WebSocket or raw TCP.
+`proxy-pool deploy vercel` implements the CLI part of `docs/PLAN.md` sections 2.4 and 6.5. It does not change deployment protection.
+
+```sh
+proxy-pool init                      # first run only; the deploy needs an existing config
+export VERCEL_TOKEN=...
+proxy-pool deploy vercel --project demo --origin https://api.example
+```
+
+- `--origin` is repeatable and each value must be an exact canonical HTTPS origin. `--endpoint-name` defaults to `vercel-<project>`; `--config` defaults to the normal config path.
+- The provider token comes from `VERCEL_TOKEN` or, with `--token-stdin`, from stdin. It is never an argv value and is never stored.
+- The project is looked up first and created only after a confirmed absence.
+- `MAGPIE_RELAY_TOKEN` (encrypted) and `MAGPIE_RELAY_ALLOWED_ORIGINS` (plain JSON array) are upserted for the production target on that project.
+- The packaged template (the Vercel adapter, the shared handler, policy and disabled egress under `lib/fetch-relay/`, `vercel.json` and `package.json`) is deployed. The deployment identity is validated against the expected project before any relay credential reaches the deployment URL.
+- Readiness is polled to a bounded deadline, then one authenticated `HEAD /health` must answer 204.
+- Only then is the local endpoint saved atomically, with capabilities exactly `["fetch"]`, the same `allowed_origins`, and a stable name. A repeated run reuses the endpoint id and the stored relay credential.
+- Success prints `endpoint <id> (<name>) at <url>` and then `fetch only`.
+
+It never creates a pool or binding. A protected deployment answers a redirect: the command reports it as protected, forwards no credential through the redirect, and registers nothing. SSO or protection changes are a separate owner decision. Vercel endpoints are fetch-only because serverless functions cannot do WebSocket or raw TCP.
+
+Mock-tested packaging is not live deployment evidence, and fetch egress remains disabled (see `workers/vercel-fetch/README.md`).
 
 ## Configuration provisioning
 
@@ -65,6 +84,21 @@ timeout_ms = 10000
 ```
 
 Then `proxy-pool check` must print `relay: <host>:443 (tunnel)`. The token is never printed.
+
+For a fetch endpoint (registered by `deploy vercel`, or restored by hand), the same file holds:
+
+```toml
+[[endpoints]]
+id = "ep_0123456789abcdef"
+name = "vercel-demo"
+kind = "vercel"
+endpoint = "https://demo-abc.vercel.app"
+capabilities = ["fetch"]
+allowed_origins = ["https://api.example"]
+auth = { type = "token", token = "<relay token>" }
+```
+
+The relay's `MAGPIE_RELAY_ALLOWED_ORIGINS` must contain the same exact origin; either list alone approves nothing. An endpoint is not a pool: add it to `[[pools]]` and a `[[bindings]]` entry before traffic uses it, and remember that provider egress is still disabled.
 
 ## systemd unit (M7, Planned)
 
@@ -124,7 +158,10 @@ A newer config may not load in an older binary; that is why the config backup is
 | `RUST_LOG` | proxy-pool | tracing filter, default `info`; `debug` shows CONNECT lines |
 | `XDG_CONFIG_HOME` | proxy-pool | config directory override |
 | `HOME` | proxy-pool | fallback config directory |
-| `MAGPIE_RELAY_TOKEN` | Worker | shared token secret |
+| `MAGPIE_RELAY_TOKEN` | Worker, deploy CLI | Shared token secret; the deploy CLI upserts it and reuses it |
 | `MAGPIE_RELAY_USER`, `MAGPIE_RELAY_PASSWORD` | Worker | Basic credentials secret |
+| `MAGPIE_RELAY_ALLOWED_ORIGINS` | Worker, deploy CLI | JSON array of exact approved HTTPS origins |
+| `MAGPIE_RELAY_BASE_PATH` | Worker | Optional route prefix for `/fetch` and `/health`; the local endpoint URL must carry the same prefix |
+| `VERCEL_TOKEN` | deploy CLI | Vercel access token, read once and never stored; `--token-stdin` reads it from stdin instead |
 
-No other environment variables are read today. Proxy and web credentials live in the config file, not the environment.
+No other environment variables are read by the proxy or CLI today. Proxy and web credentials live in the config file, not the environment.

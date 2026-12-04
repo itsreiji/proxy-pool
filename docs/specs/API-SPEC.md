@@ -1,8 +1,9 @@
 # API specification
 
-Status: proxy client API and Worker relay protocol implemented (M1-M3); CLI
-partly implemented; web API planned (M5). Planned behavior is labeled
-`Planned (M4-M7)` and is not available today.
+Status: proxy client API and Worker relay protocol implemented (M1-M4); CLI
+partly implemented (`deploy vercel` exists); web API planned (M5). Planned
+behavior is labeled `Planned (M5-M7)` and is not available today. Production
+provider fetch egress is disabled (section 2.7).
 
 ## 1. Proxy client API (implemented)
 
@@ -15,7 +16,8 @@ listeners are `Planned (M6)`; `run` serves the HTTP listener only.
 | Form | Example | Handling |
 | --- | --- | --- |
 | CONNECT | `CONNECT example.com:443 HTTP/1.1` | Opens a TCP or relay tunnel, replies 200, copies bytes |
-| Absolute-form | `GET http://example.com/path HTTP/1.1` | Forwarded as an HTTP request |
+| Absolute-form, legacy path | `GET http://example.com/path HTTP/1.1` | Forwarded directly as an HTTP request |
+| Absolute-form, bound pool | `GET https://api.example/v1 HTTP/1.1` | HTTPS fetch through an eligible member; HTTP targets are 502 with zero egress |
 | Origin-form, other method | `GET /path HTTP/1.1` | 400 |
 
 ### 1.2 Authentication
@@ -50,25 +52,37 @@ Failure response:
 | `400 Bad Request` | `absolute-form request required (configure this as an HTTP proxy)\n` | Request has no scheme and is not CONNECT |
 | `400 Bad Request` | `malformed CONNECT authority\n` | CONNECT authority is not `host:port` |
 | `400 Bad Request` | `unsupported URI scheme\n` | Absolute-form scheme is not `http` or `https` |
+| `400 Bad Request` | `invalid fetch destination\n` | Bound HTTPS target or path fails the shared wire contract (section 2.6) |
+| `400 Bad Request` | `unsupported fetch method\n` | Bound request method is not GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS, or it is an upgrade |
 | `407 Proxy Authentication Required` | empty | Missing or bad credentials |
 | `502 Bad Gateway` | `bad gateway\n` | Upstream connect or request failed |
 | `502 Bad Gateway` | `no usable pool for this client\n` | Pools are configured and the client binding resolves to no usable pool |
 | `502 Bad Gateway` | `no tunnel-capable endpoint in pool\n` | The bound pool has no enabled, healthy endpoint with the tunnel capability |
-| `502 Bad Gateway` | `fetch relay is not available\n` | Absolute-form request while a pool binding is in effect (fetch relay is M4) |
+| `502 Bad Gateway` | `fetch relay is not available\n` | Bound HTTP target, bound HTTPS fetch with no eligible member, or unbound absolute-form |
 | `504 Gateway Timeout` | `gateway timeout\n` | Connect or request deadline expired |
 
 ### 1.4 Forwarding and CONNECT behavior
 
-Absolute-form requests are forwarded with a plain HTTP/1 client over a direct
-TCP connector. Hop-by-hop headers are stripped: tokens named by `Connection`,
+Legacy absolute-form requests (no pools configured, or an explicit legacy
+fallback) are forwarded with a plain HTTP/1 client over a direct TCP
+connector. Hop-by-hop headers are stripped: tokens named by `Connection`,
 plus `Proxy-Authorization`, `Connection`, `TE`, `Trailer`, `Transfer-Encoding`,
 `Upgrade`, `Proxy-Connection` and `Keep-Alive`. The request up to the response
 headers is bounded by `connect_timeout_ms`; streamed body reads are not
-bounded (a whole-request deadline covering body reads is still planned). With a
-pool binding in effect, absolute-form requests fail closed with 502. No relay is
-used for absolute-form requests today; the fetch relay is `Planned (M4)`, and
-no TLS connector is configured, so an `https` absolute-form URI is accepted by
-the scheme check but is not given TLS by this client.
+bounded. No TLS connector is configured, so an `https` absolute-form URI is
+accepted by the scheme check but is not given TLS by this forwarder.
+
+With a pool binding in effect, absolute-form dispatch goes through the fetch
+path instead (`crates/proxy/src/fetch.rs`). Only explicit HTTPS targets are
+accepted; an HTTP target is `502 fetch relay is not available` with zero
+egress, never a rewrite or direct fallback. The target origin must be approved
+by the selected endpoint and by the relay, and the member must declare the
+`fetch` capability. The request deadline is anchored at admission to the first
+attempted endpoint's `timeout_ms`; a later endpoint never resets or extends
+it, and setup also shares the `connect_timeout_ms` budget. A request is retried
+only before dispatch and only when its body was already empty; an ambiguous
+disconnect, partial upload, partial response or relay fault is terminal and
+never replayed. See `docs/pools.md`.
 
 CONNECT authority parsing: `host:port`, with IPv6 literals bracketed
 (`[::1]:443`). The host must be non-empty and contain no whitespace or `/`; the
@@ -86,31 +100,44 @@ tunnel-capable members, sharing one `connect_timeout_ms` budget across at most
 the Worker confirms the target may fail over; a confirmed tunnel is never
 replayed. An unbound or unusable pool is 502, never a direct connection, unless
 the binding sets `allow_legacy_fallback = true`. When no pools are configured
-the `[relay]` path above still applies. Absolute-form requests under a pool
-binding fail closed with 502 until the fetch relay (M4).
+the `[relay]` path above still applies.
 
 ## 2. Worker relay protocol (implemented)
 
-### 2.1 Endpoint and pre-upgrade responses
+### 2.1 Endpoint and route responses
 
-`GET /tunnel` with a WebSocket upgrade and `HEAD /health` are accepted.
-The table below describes the M3 tunnel behavior; M4 health/fetch changes are
-specified in section 2.7.
+Cloudflare serves `GET /tunnel` with a WebSocket upgrade, `HEAD /health` and
+the fetch route. Vercel serves only `/health` and `/fetch`; it has no
+`/tunnel`.
+
+Tunnel (`/tunnel`, Cloudflare only):
 
 | Condition | Status | Headers | Body |
 | --- | --- | --- | --- |
-| Path is neither `/tunnel` nor `/health` | `404` | none | `not found` |
-| Method is not GET on `/tunnel`, or not HEAD on `/health` | `405` | none | `method not allowed` |
+| Method is not GET | `405` | none | `method not allowed` |
 | `Upgrade` is not `websocket` (case-insensitive) | `426` | `Upgrade: websocket` | `expected a websocket upgrade` |
-| `HEAD /health` with a valid credential | `204` | none | empty |
 | No credential binding configured | `403` | none | `relay credentials are not configured` |
 | `x-relay-auth` present but wrong or unconfigured | `401` | `x-relay-auth: required` | `unauthorized` |
 | Basic attempted but wrong or unconfigured | `407` | `Proxy-Authenticate: Basic realm="proxy-pool"` | `proxy authentication required` |
 | No auth header at all | `401` | `x-relay-auth: required` | `unauthorized` |
 | `Proxy-Authorization` with a non-Basic scheme | `401` | `x-relay-auth: required` | `unauthorized` |
 
-`/health` now uses the shared fetch handler (section 2.7); a successful probe
-remains `204` with an empty body.
+Health and fetch (`/health`, `/fetch`) use the shared handler (section 2.7).
+Every failure there has an empty body and an `x-relay-error` class:
+
+| Condition | Status | Headers |
+| --- | --- | --- |
+| `HEAD /health` with a valid credential | `204` | none |
+| Any other method on health | `405` | `x-relay-error: method` |
+| Unknown route, or a query/fragment on the route | `404` | `x-relay-error: route` |
+| Missing, partial or conflicting credential configuration | `403` | `x-relay-error: configuration` |
+| Missing or wrong token, or conflicting request credentials | `401` | `x-relay-auth: required`, `x-relay-error: authentication` |
+| Attempted Basic failure | `407` | `Proxy-Authenticate: Basic realm="proxy-pool"`, `x-relay-error: authentication` |
+| Invalid target/path syntax | `400` | `x-relay-error: destination` |
+| Unapproved origin or private host | `403` | `x-relay-error: destination` |
+| Unsupported method or upgrade | `405` | `x-relay-error: method` |
+| Approved request while egress is disabled | `502` | `x-relay-error: safety-unavailable` |
+| Upstream or stream failure | `502` | `x-relay-error: upstream` |
 
 ### 2.2 Credentials
 
@@ -180,10 +207,11 @@ rejected IPv4 address. Other special-use ranges (for example TEST-NET-1) are not
 The guard inspects the hostname string, not its resolution, so DNS rebinding
 remains a residual risk (`docs/relay.md`).
 
-### 2.6 Fetch destination primitives (M4 Task 1)
+### 2.6 Fetch destination primitives (M4)
 
-The core syntax and approval policy exist; provider handlers now implement the
-disabled contract in section 2.7. Fetch transport and proxy dispatch remain planned. Shared examples are in
+The core syntax and approval policy, the shared provider handler, the Rust
+transport and the local proxy dispatch are implemented. Production provider
+egress remains disabled (section 2.7). Shared examples are in
 `tests/fixtures/fetch-contract.json`.
 
 - `x-relay-target`: exactly one canonical ASCII HTTPS origin, at most 2048
@@ -206,7 +234,7 @@ disabled contract in section 2.7. Fetch transport and proxy dispatch remain plan
   The relay must independently enforce public-only destination addresses at
   connection time and verify TLS identity; syntax approval is not that boundary.
 
-### 2.7 Shared fetch handler (M4 Task 2, provider egress disabled)
+### 2.7 Shared fetch handler (M4, provider egress disabled)
 
 Both adapters use `workers/fetch-relay/`. Only Cloudflare keeps `/tunnel`,
 unchanged. Fetch and health authenticate before body access or resolution.
@@ -239,9 +267,17 @@ The internal connector derives authority/framing from the approved URL.
 Origin 3xx is returned without a second request. Relay errors have empty bodies
 and reserved sanitized `x-relay-error` classes; origin-supplied markers are removed.
 
-Vercel source packaging/routes and deployment remain Task 6. No live-provider
-success is claimed. The dated provider documentation review and remaining gate
-are in `workers/fetch-relay/README.md`.
+Vercel packaging is implemented. `workers/vercel-fetch/vercel.json` routes
+`/fetch` and `/health` to `/api/relay`, which delegates to the shared handler;
+there is no tunnel route. `proxy-pool deploy vercel` packages the adapter and
+shared sources, upserts the protected environment values, verifies the
+deployment identity and an authenticated health 204, then registers a
+fetch-only local endpoint (section 3). No live-provider success is claimed. The
+dated provider documentation review and remaining gate are in
+`workers/fetch-relay/README.md`.
+
+Local proxy dispatch is in section 1.4: explicit HTTPS absolute-form through a
+bound pool, an admission-anchored deadline and no replay after dispatch.
 
 ## 3. CLI surface
 
@@ -252,6 +288,7 @@ are in `workers/fetch-relay/README.md`.
 | `proxy-pool init` | `--config <path>`, `--force` | Refuses an existing file without `--force`; generates 16-character passwords for web and proxy, a 32-byte hex JWT secret, saves hashes, prints the plaintext passwords once |
 | `proxy-pool run` | `--config <path>`, `--bind <addr>` | Loads and validates config, overrides the proxy bind, serves until Ctrl-C, drains connections for up to 5 seconds |
 | `proxy-pool check` | `--config <path>` | Loads and validates config, prints a summary; it does not test endpoints today |
+| `proxy-pool deploy vercel` | `--config <path>`, `--project <name>`, `--origin <https-origin>` (repeatable), `--endpoint-name <name>`, `--token-stdin` | Packages and deploys the Vercel fetch adapter, verifies deployment identity and health, then registers a fetch-only local endpoint |
 
 `--config` defaults to the config path in section "Config store" of
 `docs/specs/DDD.md`. A missing file on `run` reports
@@ -265,15 +302,25 @@ are in `workers/fetch-relay/README.md`.
 branch, `relay: invalid url (tunnel)` (unreachable through the CLI because
 config validation rejects the URL first). Credentials are never printed.
 
+`deploy vercel` requires an existing config (run `init` first). It reads the
+provider token from `VERCEL_TOKEN` or, with `--token-stdin`, from stdin; never
+from argv. On success it prints two lines, for example
+`endpoint ep_0123456789abcdef (vercel-demo) at https://demo-abc.vercel.app` and
+`fetch only`, and never a credential. It creates no pool or binding. A repeated
+run reuses the endpoint id and stored relay credential. A protected deployment
+(redirect) is refused without forwarding a credential or registering locally.
+A readiness timeout or failed health check leaves a possible remote deployment
+unregistered. A failed config save reports the deployment id and reason and
+leaves the config untouched.
+
 Exit codes: 0 on success; 1 on failure, with `proxy-pool: <error>` on stderr.
 Logging uses `RUST_LOG` through `EnvFilter`, default `info`.
 
-### 3.2 Planned (M4-M7)
+### 3.2 Planned
 
 | Command | Purpose |
 | --- | --- |
 | `proxy-pool deploy cf` | Deploy a Cloudflare Worker |
-| `proxy-pool deploy vercel` | Deploy a Vercel function |
 | `proxy-pool pool list\|add\|remove\|test` | Manage and test pools |
 | `proxy-pool status` | Endpoint health summary |
 | `proxy-pool import <file>` | Import endpoints and pools |

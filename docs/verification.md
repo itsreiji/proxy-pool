@@ -3,6 +3,49 @@
 Manual checks that need a real client or a real provider. Each run gets a row;
 the tables stay empty until a check is actually run.
 
+## Automated local results (M4)
+
+Run on 2026-12-04 from the repository root at `8050eed` plus this documentation
+change. These are local results only: loopback fixtures, in-process fakes and
+mocks. They do not prove provider egress, live deployment or SSO behavior.
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| Rust workspace | `cargo test` | 260 passed, 0 failed, 0 ignored |
+| Formatting | `cargo fmt --check` | clean |
+| Lints | `cargo clippy --all-targets -- -D warnings` | clean |
+| Cloudflare Worker | `cd workers/cloudflare-tunnel && npm test` | 36 passed, 0 failed |
+| Shared fetch handler | `cd workers/fetch-relay && npm test` | 17 contract tests + 2 production-process tests passed, 0 failed |
+| Vercel adapter | `cd workers/vercel-fetch && npm test` | 18 passed, 0 failed |
+| CLI help | `proxy-pool deploy --help`, `proxy-pool deploy vercel --help` | exit 0; flags match `docs/specs/API-SPEC.md` |
+| Packaged template | `cargo test -p proxy-pool-cli --test deploy_vercel packaging_routes_fetch_and_health_and_keeps_egress_disabled` | passed |
+
+## Fetch relay and Vercel deployment (M4)
+
+Automated counterparts are the Rust and Node suites above. These checks need a
+real provider and were NOT run. The provider egress connector is not
+implemented, so a fetch cannot succeed in production yet; a health `204` only
+proves reachability and credentials.
+
+1. Deploy with a real token:
+   `proxy-pool deploy vercel --project <name> --origin https://<approved-origin>`.
+2. Confirm the output is `endpoint <id> (<name>) at <url>` followed by
+   `fetch only`, that `proxy-pool check` counts the endpoint, and that the
+   config is 0600.
+3. Add the endpoint to a pool and a `*` binding, then start the proxy with
+   `RUST_LOG=debug proxy-pool run`.
+4. Send one explicit HTTPS absolute-form request through the proxy to the
+   approved origin.
+5. Confirm the request succeeds only once a reviewed provider connector
+   exists; today the expected answer is 502 with a sanitized relay failure.
+6. Confirm no credential appears in the output or logs.
+7. Repeat against a protected deployment and confirm it is reported as
+   protected, with no credential forwarded and nothing registered locally.
+
+| Date | Deployment URL | Result | Notes |
+| ---- | -------------- | ------ | ----- |
+|      |                |        |       |
+
 ## Real client through the proxy
 
 The automated counterpart is `crates/proxy/tests/real_client.rs` (curl through

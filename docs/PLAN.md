@@ -1,6 +1,6 @@
 # proxy-pool - concrete implementation plan
 
-Status: M1-M3 implemented and tested (foundation, Cloudflare tunnel, pool core); M4-M7 planned.
+Status: M1-M3 implemented and tested (foundation, Cloudflare tunnel, pool core); M4 implemented locally (fetch relay, Vercel deploy, fetch dispatch) with provider fetch egress still disabled by the safety gate; M5-M7 planned.
 
 ## 1. Goal
 
@@ -72,9 +72,9 @@ MITM), so the relay must carry raw bytes.
   `connect()` from `cloudflare:sockets`. This is the only vendor that can serve
   CONNECT in scope. It also serves the fetch relay.
 - **Vercel**: serverless functions have no WebSocket upgrade or raw TCP
-  sockets. In the planned M4 contract it serves only explicit HTTPS fetch
-  requests using the relay-header protocol, not plain HTTP targets. Every
-  HTTPS CONNECT must skip it.
+  sockets. In the M4 contract it serves only explicit HTTPS fetch requests
+  using the relay-header protocol, not plain HTTP targets. Every HTTPS CONNECT
+  must skip it.
 
 UI consequences:
 
@@ -218,7 +218,7 @@ write-only in the API (`hasToken`, `hasPass`), config writes are atomic
 
 ### 5.2 Fetch relay (Cloudflare and Vercel)
 
-**Approved decision (2026-12-04), planned M4:** All upstream targets are HTTPS
+**Approved decision (2026-12-04), M4:** All upstream targets are HTTPS
 for the LLM gateway path: client/gateway -> proxy pool -> relay provider ->
 HTTPS LLM endpoint (for example, OpenRouter). Fetch accepts explicit HTTPS
 absolute-form requests for operator-approved origins. The wire contract uses
@@ -233,9 +233,12 @@ Cloudflare tunnel. This differs from an explicit HTTPS fetch request;
 fetch-only providers cannot transparently carry CONNECT. Bound HTTP targets
 remain rejected with 502 and zero egress, without silent HTTP-to-HTTPS rewrite
 or direct fallback. This decision does not change implemented legacy direct
-HTTP forwarding or add TLS support to that legacy forwarder. At the M3
-baseline, bound and unbound absolute-form requests still return 502; M4 fetch
-support remains planned until implementation and acceptance checks pass.
+HTTP forwarding or add TLS support to that legacy forwarder. M4 implements
+explicit HTTPS fetch dispatch through a bound pool, the shared
+Cloudflare/Vercel handler and the Vercel deployment CLI. Production provider
+fetch egress remains disabled until connection-time destination enforcement is
+implemented and reviewed, so fetch acceptance is not complete; authenticated
+health `204` is not evidence of it. Bound HTTP targets stay a zero-egress 502.
 
 ## 6. Magpie parity checklist (UI/UX)
 
@@ -320,7 +323,13 @@ proxy-pool status         # endpoint health summary
 proxy-pool import <file>  # import endpoints/pools
 ```
 
-Flags: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
+Implemented today: `init`, `run`, `check` and `deploy vercel`. The other
+commands in this list are planned. The global flags `--no-web`, `--log-level`
+and `--json` are also planned; `--config` and `--bind` exist, and the deploy
+command has its own flags (`--project`, repeatable `--origin`,
+`--endpoint-name`, `--token-stdin`).
+
+Global flags in the design: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
 
 ## 9. Security requirements
 
@@ -355,7 +364,7 @@ Flags: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
 1. **M1 - Skeleton**: workspace, config load/save (0600, atomic), auth hashing, HTTP proxy listener (absolute-form + CONNECT via direct TCP), CLI `run`/`check`.
 2. **M2 - Cloudflare tunnel**: Worker WS template, `connect()`, handshake, WsTunnel transport, end-to-end CONNECT through one Worker.
 3. **M3 - Pool core**: endpoints, pools, bindings, strategies, health monitor, failover, concurrency, timeouts.
-4. **M4 - Fetch relay + Vercel**: fetch protocol, Vercel deploy, capability gating.
+4. **M4 - Fetch relay + Vercel**: fetch protocol, Vercel deploy, capability gating. Implemented locally; provider fetch egress remains disabled by the safety gate.
 5. **M5 - Web UI (Dioxus)**: `dx` setup, login/JWT route, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages, embedded bundle in the binary.
 6. **M6 - SOCKS5 + HTTPS listener + traffic/log detail**.
 7. **M7 - Packaging**: static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd.

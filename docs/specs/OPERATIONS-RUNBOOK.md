@@ -34,7 +34,7 @@ relay: <host>:<port> (tunnel)     # or "relay: disabled"
 
 Read it as: the config parsed; which listeners the config enables; how many pool endpoints, pools and bindings exist; the bind addresses; whether a relay is configured (host only, never the token).
 
-- The three pool counts come from `[[endpoints]]`, `[[pools]]` and `[[bindings]]`; `0` means the pool path is off and CONNECT uses `[relay]` or direct TCP.
+- The three pool counts come from `[[endpoints]]`, `[[pools]]` and `[[bindings]]`. `pools: 0` disables the pool path, so CONNECT uses `[relay]` or direct TCP. With pools configured, a missing or unusable binding fails closed with 502 `no usable pool for this client` unless the binding sets `allow_legacy_fallback`, which routes to `[relay]` or direct. `pool endpoints: 0` can coexist with `pools: 1`: the pool exists but has no members.
 - `web bind` is printed, but no web listener runs yet; the web UI is Planned (M5).
 - `https` and `socks5` lines appear when enabled in config, but `run` starts only the HTTP listener; those listeners are Planned (M6).
 - A `proxy-pool status` command is listed in `docs/PLAN.md` but is not implemented.

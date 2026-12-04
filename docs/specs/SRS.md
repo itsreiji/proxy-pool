@@ -59,7 +59,7 @@ This document states functional requirements (FR-xxx) and non-functional require
 | FR-041 | Model pools with `pool_` ids, strategy, sticky window (default 30 minutes), weighted members, and enabled. | must | implemented | test (`full_pool_config_roundtrips`, `pool_member_weight_must_be_positive`) |
 | FR-042 | Model bindings from a client or listener id to ordered pool ids, with a legacy fallback flag. | must | implemented | test (`binding_clients_must_be_unique`, `exact_binding_wins_over_wildcard`) |
 | FR-043 | Support the strategies round-robin, random, least-used, weighted, sticky, latency, and session, subject to the open decision on the first-release subset. | should | implemented | test (`round_robin_cycles_through_candidates`, `random_always_returns_a_candidate`, `least_used_prefers_the_lowest_in_flight_and_round_robins_ties`, `weighted_never_picks_a_zero_weight_member`, `latency_prefers_the_lowest_sample`, `sticky_keeps_a_target_for_the_window_and_expires`, `session_is_stable_per_client_and_independent_across_clients`) |
-| FR-044 | Select only enabled, healthy, capability-matching endpoints, with at most 8 attempts. | must | implemented | test (`dead_endpoint_is_skipped`, `vercel_only_pool_is_rejected`, `all_endpoints_refusing_is_502`) |
+| FR-044 | Select only enabled, healthy, capability-matching endpoints, with at most 8 attempts. | must | implemented | test (`dead_endpoint_is_skipped`, `disabled_member_is_skipped`, `vercel_only_pool_is_rejected`, `all_endpoints_refusing_is_502`, `global_attempt_cap_is_eight`) |
 | FR-045 | Fail closed: a missing, disabled, or unusable bound pool never becomes a direct connection. | must | implemented | test (`no_binding_with_pools_is_502_and_never_direct`, `legacy_fallback_connects_directly`) |
 | FR-046 | Retry only pre-egress failures; never replay an ambiguous relay failure, a streamed partial reply, or a non-replayable request. | must | implemented | test (`fails_over_to_the_second_endpoint`), inspection (no replay after `WsTunnel::open` succeeds) |
 | FR-047 | Enforce a whole-request deadline per endpoint (default 20 seconds) covering connect, headers, and body reads. | must | planned | test |
@@ -116,7 +116,7 @@ This document states functional requirements (FR-xxx) and non-functional require
 
 | ID | Requirement | Priority | Status | Verification |
 | --- | --- | --- | --- | --- |
-| FR-090 | Apply the whole-request timeout, pre-egress-only retries, and the 8-attempt selection bound. | must | implemented | test (`one_shared_setup_budget_bounds_all_attempts`, `all_endpoints_refusing_is_502`) |
+| FR-090 | Apply the whole-CONNECT setup budget, pre-egress-only retries, and the 8-attempt selection bound. | must | implemented | test (`one_shared_setup_budget_bounds_all_attempts`, `all_endpoints_refusing_is_502`, `global_attempt_cap_is_eight`) |
 | FR-091 | Cap concurrency per listener (default 512). | must | implemented | inspection |
 | FR-092 | Support graceful shutdown with connection drain. | must | implemented | inspection |
 | FR-093 | Run the health monitor with backoff and the unknown, healthy, dead statuses. | must | implemented | test (`probes_each_endpoint_immediately_with_interval_and_backoff`, `backoff_doubles_until_it_caps`) |

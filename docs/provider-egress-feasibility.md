@@ -23,11 +23,12 @@ inference.
 
 | Provider | Verdict | Basis |
 | --- | --- | --- |
-| Cloudflare Workers | **Not established** | `connect()` takes a hostname only; no address pinning, no documented SNI/certificate controls, no egress allowlist. The documented private-address block is real but not the full boundary. |
-| Vercel (Node.js runtime) | **Enforceable at connection time in application code**, with no documented provider egress boundary | Node's documented `lookup`, TLS `servername`/`checkServerIdentity`/`rejectUnauthorized` and `socket.remoteAddress` allow a pinned, verified single-use connection. Vercel documents full Node.js API support. Requires an integration test on the deployed runtime. |
+| Cloudflare Workers | **Not established** | No documented address pinning or TLS-name control on `connect()`; Gateway can proxy `cf1:network` egress with DNS/HTTP/Network policies, but connected-address and origin-TLS enforcement are not documented for it. |
+| Vercel (Node.js runtime) | **Enforceable in Node.js; contingent on a Vercel runtime integration test** | Node's documented `lookup`, TLS `servername`/`checkServerIdentity`/`rejectUnauthorized` and `socket.remoteAddress` allow a pinned, verified single-use connection. Vercel documents full Node.js API support; the guarantee still needs a deployed-runtime test. |
 
-Neither provider has a documented platform-level egress proxy that could enforce the
-boundary instead of the connector.
+Vercel documents no platform-level egress proxy for this boundary. Cloudflare documents
+Gateway as an egress proxy for a `cf1:network` binding, but not as an enforcer of the
+connected address or origin TLS identity; see the Gateway evaluation below.
 
 ## Cloudflare Workers
 
@@ -61,9 +62,13 @@ Documented:
   >
   > — <https://developers.cloudflare.com/workers/runtime-apis/fetch/>
 
-Not documented: any SSRF control, destination allowlist, address pinning, or connected-address
-observation for `fetch()`. **Inference:** `fetch()` can satisfy (a) only because the relay
-enforces its own exact-origin allowlist, and satisfies neither (b) nor (c) at connection time.
+Not documented **for unbound global `fetch()`**: any SSRF control, destination allowlist,
+address pinning, or connected-address observation. (Workers VPC bindings are different: VPC
+Services document that they "enforce that requests are routed to their intended service
+without exposing the entire network, securing your workloads and preventing server-side
+request forgery (SSRF)" — <https://developers.cloudflare.com/workers-vpc/configuration/vpc-services/>.)
+**Inference:** global `fetch()` can satisfy (a) only because the relay enforces its own
+exact-origin allowlist, and satisfies neither (b) nor (c) at connection time.
 
 ### `cloudflare:sockets` `connect()`
 
@@ -74,12 +79,20 @@ Documented:
 - `SocketAddress` has exactly two fields: `hostname` ("The hostname to connect to.
   Example: `cloudflare.com`.") and `port`. There is no address, family, resolver or TLS-name
   parameter.
-- TLS is a boolean-ish transport choice:
+- TLS is a transport choice, not a configurable identity check:
   > "`secureTransport` \"off\" | \"on\" | \"starttls\" — Defaults to `off` ... Specifies
   > whether or not to use TLS when creating the TCP socket."
   >
   > "`startTls()` : Socket — Upgrades an insecure socket to a secure one that uses TLS,
   > returning a new Socket."
+- Workers' Node TLS support does not necessarily honour Node TLS options. The
+  `throw_on_not_implemented_tls_options` compatibility flag documents the default of
+  silently ignoring them:
+  > "When enabled, passing unsupported TLS options (e.g. `checkServerIdentity`) to
+  > `tls.connect()` or `new TLSSocket()` throws `ERR_OPTION_NOT_IMPLEMENTED` instead of
+  > silently ignoring them"
+  >
+  > — <https://developers.cloudflare.com/workers/configuration/compatibility-flags/>
 - The connected peer is reported only after connecting:
   > "`remoteAddress` string | undefined — The address of the remote peer the socket is
   > connected to. May not always be set."
@@ -96,13 +109,14 @@ Documented:
   >
   > — <https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/>
 
-Not documented: a servername/SNI override, CA selection, certificate-verification policy, or
-any way to supply the already-validated address to `connect()`. **Inference:** `connect()`
-resolves the hostname itself; `remoteAddress` can assert the peer only after the connection
-exists; and because TLS is configured through `connect()` alone, there is no documented way to
-dial an IP literal while presenting the approved host as SNI. The private-address block is a
-real platform control, but the docs give "examples", not an exhaustive specification, and it
-does not address (a) or (c).
+There is no documented address pinning or TLS-name control: no servername/SNI override, CA
+selection, certificate-verification policy, or any way to supply the already-validated
+address to `connect()`. **Inference:** `connect()` resolves the hostname itself;
+`remoteAddress` can assert the peer only after the connection exists; and because TLS is
+configured through `connect()` alone, there is no documented way to dial an IP literal while
+presenting the approved host as SNI. The private-address block is a real platform control,
+but the docs give "examples", not an exhaustive specification, and it does not address (a) or
+(c).
 
 ### `node:net` and `node:tls` compatibility
 
@@ -122,34 +136,83 @@ Documented:
   > — <https://developers.cloudflare.com/workers/runtime-apis/nodejs/tls/>
 
 This creates a plausible candidate that is **not established**: connect to a validated IP
-literal with `node:net`, then `tls.connect({ socket, servername, rejectUnauthorized: true })`.
-Workers documents which Node APIs exist, not that the Workers implementation honours the
-Node `lookup` option, the `socket` option, `servername`, or default hostname verification.
-The Workers pages must be treated as the contract here; the Node reference describes the API
-shape, not Workers network semantics.
+literal with `node:net`, then
+`tls.connect({ socket, servername: hostname, rejectUnauthorized: true })`. `servername` must
+be set explicitly: Node documents that "`tls.connect()` does not enable the SNI (Server Name
+Indication) extension by default ... To enable SNI, set the `servername` option in addition
+to `host`" (<https://nodejs.org/api/tls.html>), and with the `socket` option "`path`, `host`,
+and `port` are ignored, except for certificate validation". Workers documents which Node APIs
+exist, not that the Workers implementation honours the Node `lookup` option, the `socket`
+option, `servername`, or default hostname verification; the compatibility flag above shows
+some TLS options are silently ignored. The Workers pages must be treated as the contract
+here; the Node reference describes the API shape, not Workers network semantics.
 
-### Equivalent provider boundary
+### Equivalent provider boundary: Cloudflare Gateway
 
-- Workers VPC is documented as private-network connectivity:
-  > "Workers VPC allows you to connect your Workers to your private APIs, services, and
-  > databases in external clouds (AWS, Azure, GCP, on-premise, and others) that are not
-  > accessible from the public Internet."
+A `cf1:network` VPC Network binding is a documented egress proxy, which matters for the
+"equivalent provider boundary" question:
+
+- > "A binding with `network_id: \"cf1:network\"` sends your Worker's traffic to public
+  > Internet destinations through Cloudflare Gateway. Gateway enforces your DNS, HTTP, and
+  > Network policies and logs the traffic."
   >
-  > "VPC Networks support HTTP via fetch() and raw TCP via connect() for non-HTTP services"
+  > "Only calls made on the binding go through Gateway. A global `fetch()` does not."
   >
-  > — <https://developers.cloudflare.com/workers-vpc/>
-- No documented egress allowlist or filtering proxy for Worker traffic was found in the
-  Workers documentation reviewed. The documented Worker egress controls are the
-  private/Cloudflare-IP blocks above and VPC attachment.
+  > "`connect()` supports plaintext TCP only."
+  >
+  > "`connect()` over VPC Networks currently supports plaintext TCP only. Workers VPC does
+  > not establish TLS for `connect()`, so destinations that require implicit TLS ... are not
+  > supported. To reach an HTTPS destination, use `fetch()` with an `https://` URL."
+  >
+  > — <https://developers.cloudflare.com/workers-vpc/configuration/vpc-networks/>
+
+Gateway's documented policy surface (<https://developers.cloudflare.com/cloudflare-one/traffic-controls/>):
+
+- **DNS policies** match `Domain`/`Host` before resolution and `Resolved IP` after
+  resolution, with Allow, Block and Override actions
+  (<https://developers.cloudflare.com/cloudflare-one/traffic-controls/dns-policies/>).
+- **HTTP policies** match `Host`, `Domain`, `URL` and other request attributes with Allow or
+  Block. HTTPS inspection requires a Cloudflare root certificate or custom certificate and
+  TLS decryption (<https://developers.cloudflare.com/cloudflare-one/traffic-controls/http-policies/>).
+- **Network policies** match `Destination IP`, `Destination Port`, `Protocol`, `SNI` and
+  `SNI Domain` with Allow or Block
+  (<https://developers.cloudflare.com/cloudflare-one/traffic-controls/network-policies/>).
+
+Evaluated against the M4 requirements:
+
+- **(a) approved origin:** partially. An exact `Host`/`Domain`/`URL` Allow policy (plus a
+  catch-all Block) restricts the requested origin, and a DNS `Host` policy restricts what
+  can resolve. These match names, not the connected address; only a `Destination IP` or
+  `SNI` Network policy ties policy to the L4 destination. The policy set is tenant
+  configuration that can change independently of the relay, so the relay's own allowlist
+  remains necessary.
+- **(b) connected address public:** not established. `Destination IP` is a Network selector
+  and `Resolved IP` is a DNS selector, so an operator could block private ranges, but no
+  default private-address block for this path is documented, and the HTTP `Destination IP`
+  selector is explicitly limited: "Only applies to traffic sent through the Cloudflare One
+  Client." Whether HTTP-proxied Worker traffic exposes its actual connected IP to Network
+  policy is not documented.
+- **(c) TLS identity:** not established. HTTP inspection of HTTPS requires TLS decryption,
+  which means Gateway terminates the Worker's TLS; the Worker then verifies Gateway's
+  certificate, not the origin's, and Gateway's verification of the origin certificate is not
+  documented. Without decryption, `Host`/`URL` HTTP policies cannot apply; only SNI-based
+  Network policies can, and the Worker's end-to-end TLS verification remains its own.
+
+Gateway therefore documents a policy enforcement point and logging, not an equivalent
+enforced boundary for (b) and (c). It also cannot host the internal connector contract:
+over `cf1:network`, `connect()` is plaintext-only, so an HTTPS exchange must use
+`binding.fetch()`, which returns control of the dial and TLS to Gateway.
 
 ### Verdict
 
 **Not established.** (a) can be enforced by the relay's own origin allowlist. (b) is
-partially addressed by the documented private/localhost block, but the runtime offers no
-documented way to bind the connection to the addresses the relay validated, and the peer is
-only observable post-connect. (c) is not documented at all: there is no documented SNI or
-certificate-verification contract independent of the connect hostname. The `node:tls` path is
-a hypothesis to test, not provider evidence.
+partially addressed by the documented private/localhost block and by configurable Gateway
+`Destination IP`/`Resolved IP` policies, but the runtime offers no documented way to bind
+the connection to the addresses the relay validated, and the peer is only observable
+post-connect. (c) is not documented at all: there is no documented SNI or
+certificate-verification contract independent of the connect hostname, and Gateway's HTTPS
+inspection model does not leave origin TLS verification with the Worker. The `node:tls` path
+is a hypothesis to test, not provider evidence.
 
 ### Missing guarantees
 
@@ -158,7 +221,8 @@ a hypothesis to test, not provider evidence.
 2. A documented TLS SNI and hostname-verification contract for the approved host,
    independent of the address dialled.
 3. An exhaustive, documented public-address-only guarantee (the docs give examples).
-4. A provider egress allowlist or proxy that could enforce (a)-(c) instead.
+4. A Gateway policy guarantee that the actual connected address is public and that origin
+   TLS identity is verified for the approved host.
 
 ## Vercel (Node.js runtime)
 
@@ -219,8 +283,8 @@ The Node.js primitives needed for connection-time enforcement are documented:
   > ignored, except for certificate validation."
   >
   > — <https://nodejs.org/api/tls.html>
-- Keeping the approved hostname as the target keeps SNI and verification on that host
-  (`https.Agent` options):
+- For an `https.request`-based variant (not the `tls.connect({ socket })` path), the
+  `https.Agent` keeps SNI and verification on the target host by default:
   > "`servername` <string> the value of Server Name Indication extension to be sent to the
   > server. ... Default: host name of the target server, unless the target server is
   > specified using an IP address, in which case the default is `''` (no extension)."
@@ -233,8 +297,7 @@ The Node.js primitives needed for connection-time enforcement are documented:
     connect: { lookup (hostname, options, callback) { /* pin here */ } }
   })
   ```
-  > — <https://undici.nodejs.org/#/docs/api/Client> (page source:
-  > `docs/docs/api/Client.md` in `nodejs/undici`)
+  > — <https://github.com/nodejs/undici/blob/main/docs/docs/api/Client.md>
 
 ### Egress path on Vercel
 
@@ -246,10 +309,11 @@ Vercel documents static egress addresses, not destination filtering:
   > "NAT gateway: Traffic exits through a managed NAT gateway for consistent IPs"
   >
   > — <https://vercel.com/docs/networking/static-ips>
-- Secure Compute provides "Your own dedicated private network inside a VPC", "Static IPs
-  that won't change, plus a NAT Gateway", and "Complete isolation, so only your specified
-  resources can reach your Vercel Functions"
-  (<https://vercel.com/docs/networking/secure-compute>).
+- Secure Compute provides "Your own dedicated private network inside a VPC" and "Static IPs
+  that won't change, plus a NAT Gateway"
+  (<https://vercel.com/docs/networking/secure-compute>). Its isolation language describes
+  the private network around the project's functions, not an allowlist of outbound
+  destinations.
 
 These controls fix which source address the origin sees. They do not restrict which
 destination the function may reach, and no documented Vercel egress allowlist or filtering
@@ -261,23 +325,27 @@ proxy was found.
    results, and freeze the set.
 2. Open with `lookup(hostname, options, callback)` returning **only** that frozen set, never
    calling `dns.lookup` again, and honouring `options.all` (Happy Eyeballs passes
-   `all: true`). Keep the approved hostname as `host` so SNI and `checkServerIdentity`
-   default to it; set `rejectUnauthorized: true` explicitly.
-3. On `connect`/`secureConnect`, compare `socket.remoteAddress` with the pinned address
+   `all: true`). Then wrap the connected socket with
+   `tls.connect({ socket, servername: hostname, rejectUnauthorized: true })`. Set
+   `servername` explicitly: "`tls.connect()` does not enable the SNI (Server Name
+   Indication) extension by default"; with the `socket` option, "`path`, `host`, and `port`
+   are ignored, except for certificate validation" (<https://nodejs.org/api/tls.html>).
+   `checkServerIdentity` verifies the certificate against this `servername`.
+3. On `secureConnect`, compare `socket.remoteAddress` with the pinned address
    (normalising IPv4-mapped IPv6) and destroy the socket before writing any request bytes on
    mismatch.
 4. Send exactly one request on that socket, return any 3xx unchanged instead of following
    `Location`, and never retry or re-resolve.
 
 This satisfies (a) by the relay's allowlist, (b) by pinning plus a pre-request peer check, and
-(c) by SNI plus default certificate hostname verification.
+(c) by explicit SNI plus the default `checkServerIdentity` against that servername.
 
 ### Verdict
 
-**Enforceable at connection time in application code on the Node.js runtime.** The
-mechanism is documented by Node and Vercel states full Node.js API support. No Vercel-level
-egress boundary is documented, so the guarantee is the connector's, not the platform's, and
-it must be proven by an integration test on the deployed runtime.
+**Enforceable in Node.js; contingent on a Vercel runtime integration test.** The mechanism
+is documented by Node and Vercel states full Node.js API support. No Vercel-level egress
+boundary is documented, so the guarantee is the connector's, not the platform's, and it must
+be proven by an integration test on the deployed runtime.
 
 ### Missing guarantees
 
@@ -292,14 +360,16 @@ it must be proven by an integration test on the deployed runtime.
 Keep `workers/fetch-relay/src/egress.js` a `supported: false` stub until a connector is
 implemented and independently tested.
 
-1. **Vercel is the only currently documented path.** Implement `egress.open` for the Vercel
-   Node runtime as above, with a local TLS fixture (pinned address, wrong-host certificate,
-   rebinding lookup, redirect response) and a deployed canary that proves
+1. **Vercel is the only currently documented connector path.** Implement `egress.open` for
+   the Vercel Node runtime as above, with a local TLS fixture (pinned address, wrong-host
+   certificate, rebinding lookup, redirect response) and a deployed canary that proves
    `socket.remoteAddress` equals the pinned address and that a non-pinned lookup is refused.
    Then have a separate reviewer check the exact diff and evidence.
 2. **Do not enable Cloudflare fetch egress.** If Cloudflare is still desired, prototype the
    `node:net` IP-literal plus `node:tls` `servername` path in `workerd` first; it is a
    hypothesis, and only official Workers documentation of those semantics would make it
-   provider evidence.
+   provider evidence. A `cf1:network` Gateway design is a separate product decision: it can
+   restrict named destinations and log traffic, but does not document connected-address or
+   origin-TLS enforcement, and `connect()` through it is plaintext-only.
 3. Never replace this with a DNS precheck followed by global `fetch()`; that remains the
    explicitly rejected design.

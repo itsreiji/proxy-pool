@@ -185,7 +185,16 @@ export function isPublicTarget(host) {
   if (v4) return isPublicIpv4(v4);
   const v6 = parseIpv6(name);
   if (v6) return isPublicIpv6(v6);
+  if (looksNumeric(name)) return false;
   return true;
+}
+
+// inet_aton-style hosts ("127.1", "0177.0.0.1", "0x7f.0.0.1", "2130706433") are
+// not plain dotted-decimal IPv4, but a resolver may still read them as one.
+function looksNumeric(name) {
+  const labels = name.split(".");
+  if (labels.length > 4) return false;
+  return labels.every((label) => /^(0x[0-9a-f]+|[0-9]+)$/.test(label));
 }
 
 function parseIpv4(text) {
@@ -251,9 +260,19 @@ function isPublicIpv4(bytes) {
 
 function isPublicIpv6(bytes) {
   const zeroPrefix = (length) => bytes.slice(0, length).every((byte) => byte === 0);
+  const matchesPrefix = (prefix) => prefix.every((byte, index) => bytes[index] === byte);
   if (zeroPrefix(16)) return false;
   if (zeroPrefix(15) && bytes[15] === 1) return false;
+  // ::ffff:a.b.c.d
   if (zeroPrefix(10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return isPublicIpv4(bytes.slice(12));
+  }
+  // ::ffff:0:a.b.c.d (IPv4-translated)
+  if (matchesPrefix([0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0])) {
+    return isPublicIpv4(bytes.slice(12));
+  }
+  // 64:ff9b::a.b.c.d (NAT64)
+  if (matchesPrefix([0, 0x64, 0xff, 0x9b]) && bytes.slice(4, 12).every((byte) => byte === 0)) {
     return isPublicIpv4(bytes.slice(12));
   }
   if (zeroPrefix(12)) return isPublicIpv4(bytes.slice(12));

@@ -205,6 +205,23 @@ test("isPublicTarget rejects local, private, link-local, CGNAT, ULA and mapped a
   for (const host of rejected) assert.equal(isPublicTarget(host), false, host);
 });
 
+test("non-canonical numeric IPv4 forms are rejected", () => {
+  for (const host of ["127.1", "0177.0.0.1", "0x7f.0.0.1", "2130706433"]) {
+    assert.equal(isPublicTarget(host), false, host);
+  }
+  assert.equal(isPublicTarget("example.com"), true);
+  assert.equal(isPublicTarget("8.8.8.8"), true);
+});
+
+test("NAT64 and IPv4-translated targets unwrap to the IPv4 checks", () => {
+  for (const host of ["[64:ff9b::127.0.0.1]", "[::ffff:0:127.0.0.1]"]) {
+    assert.equal(isPublicTarget(host), false, host);
+  }
+  for (const host of ["[64:ff9b::8.8.8.8]", "[::ffff:0:8.8.8.8]"]) {
+    assert.equal(isPublicTarget(host), true, host);
+  }
+});
+
 test("happy path echoes bytes through the tunnel", async () => {
   const echo = await startEcho();
   try {

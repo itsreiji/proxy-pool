@@ -64,11 +64,36 @@ pub trait Transport {
 
 pub struct HttpsTransport {
     timeout: Duration,
+    /// Test-only dial target. Production always dials [`API_HOST`]:443.
+    #[cfg(test)]
+    test_target: Option<TestTarget>,
+}
+
+#[cfg(test)]
+struct TestTarget {
+    addr: std::net::SocketAddr,
+    roots: rustls::RootCertStore,
 }
 
 impl HttpsTransport {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            #[cfg(test)]
+            test_target: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_target(
+        timeout: Duration,
+        addr: std::net::SocketAddr,
+        roots: rustls::RootCertStore,
+    ) -> Self {
+        Self {
+            timeout,
+            test_target: Some(TestTarget { addr, roots }),
+        }
     }
 }
 
@@ -84,13 +109,31 @@ impl Transport for HttpsTransport {
             return Err(DeployError::Provider);
         }
         let timeout = self.timeout;
+        #[cfg(test)]
+        let test_target = self.test_target.as_ref();
         let exchange = async move {
-            let tcp = TcpStream::connect((API_HOST, API_PORT))
-                .await
-                .map_err(|_| DeployError::Provider)?;
+            #[cfg(test)]
+            let (tcp, server, roots) = match test_target {
+                Some(target) => (
+                    TcpStream::connect(target.addr).await,
+                    ServerName::IpAddress(target.addr.ip().into()),
+                    target.roots.clone(),
+                ),
+                None => (
+                    TcpStream::connect((API_HOST, API_PORT)).await,
+                    ServerName::try_from(API_HOST).map_err(|_| DeployError::Provider)?,
+                    root_store(),
+                ),
+            };
+            #[cfg(not(test))]
+            let (tcp, server, roots) = (
+                TcpStream::connect((API_HOST, API_PORT)).await,
+                ServerName::try_from(API_HOST).map_err(|_| DeployError::Provider)?,
+                root_store(),
+            );
+            let tcp = tcp.map_err(|_| DeployError::Provider)?;
             tcp.set_nodelay(true).map_err(|_| DeployError::Provider)?;
-            let connector = tls_connector()?;
-            let server = ServerName::try_from(API_HOST).map_err(|_| DeployError::Provider)?;
+            let connector = tls_connector(roots)?;
             let tls = connector
                 .connect(server, tcp)
                 .await
@@ -110,6 +153,7 @@ impl Transport for HttpsTransport {
             let mut builder = Request::builder()
                 .method(method)
                 .uri(&request.path)
+                // Always the fixed authority, even for a test dial target.
                 .header(header::HOST, API_HOST)
                 .header(
                     header::AUTHORIZATION,
@@ -153,12 +197,12 @@ impl Transport for HttpsTransport {
 // that ring has no post-quantum algorithms; an explicit provider is still the
 // supported way to avoid depending on a process-wide default.
 #[allow(deprecated)]
-fn tls_connector() -> Result<TlsConnector, DeployError> {
+fn tls_connector(roots: rustls::RootCertStore) -> Result<TlsConnector, DeployError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| DeployError::Provider)?
-        .with_root_certificates(root_store())
+        .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
 }
@@ -171,11 +215,155 @@ fn root_store() -> rustls::RootCertStore {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        convert::Infallible,
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use http::{Method as HttpMethod, Response};
+    use http_body_util::Full;
+    use hyper::{body::Incoming, server::conn::http1 as server_http1, service::service_fn};
+    use tokio::{
+        net::TcpListener,
+        sync::mpsc,
+        time::{sleep, timeout},
+    };
+    use tokio_rustls::{TlsAcceptor, rustls};
+
     use super::*;
 
+    const CERT: &[u8] = include_bytes!("../../../../transport/tests/fixtures/relay-test-cert.der");
+    const KEY: &[u8] = include_bytes!("../../../../transport/tests/fixtures/relay-test-key.der");
+    const ROOT: &[u8] = include_bytes!("../../../../transport/tests/fixtures/relay-test-root.der");
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn roots() -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(ROOT.to_vec()))
+            .unwrap();
+        roots
+    }
+
+    fn server_tls() -> rustls::ServerConfig {
+        let cert = rustls::pki_types::CertificateDer::from(CERT.to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(KEY.to_vec()),
+        );
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        #[allow(deprecated)]
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap()
+    }
+
+    struct Recorded {
+        method: HttpMethod,
+        uri: String,
+        host: String,
+        authorization: String,
+    }
+
+    /// One-request TLS server that records the request head and answers JSON.
+    async fn tls_server() -> (SocketAddr, mpsc::UnboundedReceiver<Recorded>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_tls()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let service = service_fn(move |request: http::Request<Incoming>| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(Recorded {
+                        method: request.method().clone(),
+                        uri: request.uri().to_string(),
+                        host: request
+                            .headers()
+                            .get(header::HOST)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string(),
+                        authorization: request
+                            .headers()
+                            .get(header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string(),
+                    });
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                        b"{\"ok\":true}",
+                    ))))
+                }
+            });
+            let _ = server_http1::Builder::new()
+                .serve_connection(TokioIo::new(tls), service)
+                .await;
+        });
+        (addr, rx)
+    }
+
     #[tokio::test]
-    async fn absolute_form_paths_are_refused_before_any_io() {
-        let mut transport = HttpsTransport::new(Duration::from_millis(1));
+    async fn https_exchange_uses_the_fixed_authority_and_bearer_token() {
+        let (addr, mut recorded) = tls_server().await;
+        let token = Secret::new("synthetic-provider-token".into());
+        let mut transport = HttpsTransport::with_test_target(WAIT, addr, roots());
+
+        let response = transport
+            .execute(
+                &token,
+                ProviderRequest {
+                    method: Method::Get,
+                    path: "/v9/projects/demo".into(),
+                    body: None,
+                },
+            )
+            .await
+            .expect("the exchange succeeds");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"{\"ok\":true}");
+        let recorded = timeout(WAIT, recorded.recv())
+            .await
+            .expect("the server records the request")
+            .expect("the request channel is open");
+        assert_eq!(recorded.method, HttpMethod::GET);
+        assert_eq!(recorded.uri, "/v9/projects/demo");
+        assert_eq!(
+            recorded.host, API_HOST,
+            "the Host header stays the fixed authority even when dialing the test server"
+        );
+        assert!(
+            recorded.authorization == format!("Bearer {}", token.expose()),
+            "the provider token is sent as bearer"
+        );
+    }
+
+    #[tokio::test]
+    async fn absolute_form_paths_are_refused_without_a_connection_attempt() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let accept = tokio::spawn(async move {
+            loop {
+                let (_stream, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut transport =
+            HttpsTransport::with_test_target(Duration::from_millis(50), addr, roots());
         for path in ["https://evil.example/x", "//evil.example/x", "x"] {
             let error = match transport
                 .execute(
@@ -193,5 +381,12 @@ mod tests {
             };
             assert!(matches!(error, DeployError::Provider), "{path}");
         }
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "the path check must run before any connection attempt"
+        );
+        accept.abort();
     }
 }

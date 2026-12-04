@@ -12,7 +12,7 @@ use std::{
 use proxy_pool_cli::deploy::{
     DeployError, DeployRequest, Deployment, DeploymentRequest, EndpointRegistration, EnvTarget,
     EnvType, HealthProbe, Method, Project, Provider, ProviderRequest, ProviderResponse, ReadyState,
-    Secret, Transport, VercelApi, deploy_vercel, register_endpoint,
+    RelayHealthProbe, Secret, Transport, VercelApi, deploy_vercel, register_endpoint,
 };
 use proxy_pool_core::config::{Capability, Config, EndpointAuth, EndpointKind};
 
@@ -49,6 +49,7 @@ fn deployment(url: &str, project_id: &str, ready_state: ReadyState) -> Deploymen
         id: "dpl_1".into(),
         url: Some(url.into()),
         project_id: Some(project_id.into()),
+        project_name: Some("demo".into()),
         ready_state,
     }
 }
@@ -176,14 +177,24 @@ impl Provider for FakeProvider {
 
 struct FakeHealth {
     calls: Vec<(String, EndpointAuth)>,
-    status: u16,
+    responses: VecDeque<Result<u16, DeployError>>,
+    fallback: u16,
 }
 
 impl FakeHealth {
     fn new(status: u16) -> Self {
         Self {
             calls: Vec::new(),
-            status,
+            responses: VecDeque::new(),
+            fallback: status,
+        }
+    }
+
+    fn sequence(responses: impl IntoIterator<Item = Result<u16, DeployError>>) -> Self {
+        Self {
+            calls: Vec::new(),
+            responses: responses.into_iter().collect(),
+            fallback: 204,
         }
     }
 }
@@ -191,7 +202,7 @@ impl FakeHealth {
 impl HealthProbe for FakeHealth {
     async fn probe(&mut self, origin: &str, auth: &EndpointAuth) -> Result<u16, DeployError> {
         self.calls.push((origin.into(), auth.clone()));
-        Ok(self.status)
+        self.responses.pop_front().unwrap_or(Ok(self.fallback))
     }
 }
 
@@ -429,6 +440,7 @@ async fn ambiguous_deploy_is_not_replayed() {
 async fn an_invalid_deployment_url_receives_no_credential() {
     for url in [
         "http://demo-abc.vercel.app",
+        "https://vercel.app",
         "https://demo-abc.vercel.app.evil.example",
         "https://user@demo-abc.vercel.app",
         "https://demo-abc.vercel.app/path",
@@ -483,6 +495,60 @@ async fn an_unexpected_health_status_blocks_registration() {
 
     assert!(matches!(error, DeployError::Health { status: 200, .. }));
     assert_eq!(endpoint_count(&config), 0);
+}
+
+#[tokio::test]
+async fn transient_health_failures_are_retried_until_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = temp_config(&dir);
+    let mut provider = FakeProvider::found();
+    // Every probe answers 500: retryable, but only until the deadline.
+    let mut health = FakeHealth::new(500);
+    let mut request = request();
+    request.readiness_timeout = Duration::from_millis(30);
+    request.poll_interval = Duration::from_millis(5);
+
+    let error = deploy_vercel(&mut provider, &mut health, &config, &request)
+        .await
+        .expect_err("a permanently failing health check must time out");
+
+    assert!(matches!(error, DeployError::HealthFailed { .. }));
+    assert!(health.calls.len() > 1, "500 is retried");
+    assert!(health.calls.len() < 20, "retries are bounded");
+    assert_eq!(endpoint_count(&config), 0);
+}
+
+#[tokio::test]
+async fn a_health_probe_error_is_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = temp_config(&dir);
+    let mut provider = FakeProvider::found();
+    let mut health = FakeHealth::sequence([Err(DeployError::Provider)]);
+
+    let error = deploy_vercel(&mut provider, &mut health, &config, &request())
+        .await
+        .expect_err("a probe error must fail");
+
+    assert!(matches!(error, DeployError::HealthFailed { .. }));
+    assert_eq!(health.calls.len(), 1, "a probe error is not retried");
+    assert_eq!(endpoint_count(&config), 0);
+}
+
+#[tokio::test]
+async fn relay_health_probe_refuses_a_non_https_origin_before_io() {
+    let mut probe = RelayHealthProbe {
+        timeout: Duration::from_millis(50),
+    };
+    let auth = EndpointAuth::Token {
+        token: "synthetic-probe-token".into(),
+    };
+    for origin in ["http://127.0.0.1:1", "not a url"] {
+        let error = probe
+            .probe(origin, &auth)
+            .await
+            .expect_err("an unsafe origin must be refused");
+        assert!(matches!(error, DeployError::Provider), "{origin}");
+    }
 }
 
 #[tokio::test]
@@ -542,6 +608,160 @@ async fn a_failed_config_save_leaves_no_partial_registration() {
 }
 
 #[tokio::test]
+async fn a_missing_config_is_a_local_load_error_not_a_remote_divergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.toml");
+    let mut provider = FakeProvider::found();
+    let mut health = FakeHealth::new(204);
+
+    let error = deploy_vercel(&mut provider, &mut health, &path, &request())
+        .await
+        .expect_err("a missing config must fail");
+
+    assert!(matches!(error, DeployError::ConfigLoad { .. }));
+    assert!(provider.calls.is_empty(), "no provider call");
+    assert!(health.calls.is_empty());
+    let message = error.to_string();
+    assert!(
+        !message.contains("remote deployment") && !message.contains("was verified"),
+        "a local load failure must not claim a remote result: {message}"
+    );
+    assert_no_credentials(&message);
+}
+
+#[tokio::test]
+async fn a_same_named_non_vercel_endpoint_is_rejected_before_any_credential_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let colliding = "colliding-endpoint-credential-synthetic-value";
+    let mut config = Config::default();
+    config
+        .endpoints
+        .push(proxy_pool_core::config::EndpointConfig {
+            id: "ep_0123456789abcdef".into(),
+            name: "vercel-demo".into(),
+            endpoint: "https://relay.example".into(),
+            capabilities: vec![Capability::Tunnel],
+            auth: EndpointAuth::Token {
+                token: colliding.into(),
+            },
+            ..Default::default()
+        });
+    config.save(&path).unwrap();
+
+    let mut provider = FakeProvider::found();
+    let mut health = FakeHealth::new(204);
+    let error = deploy_vercel(&mut provider, &mut health, &path, &request())
+        .await
+        .expect_err("a non-Vercel collision must be rejected");
+
+    assert!(matches!(error, DeployError::EndpointNameConflict { .. }));
+    assert!(
+        provider.calls.is_empty(),
+        "no provider call before the collision check"
+    );
+    assert!(
+        provider.env_writes.is_empty(),
+        "the colliding credential is never upserted"
+    );
+    assert!(
+        health.calls.is_empty(),
+        "the colliding credential is never probed"
+    );
+    assert!(
+        !provider
+            .env_writes
+            .iter()
+            .any(|(_, value, ..)| value == colliding)
+    );
+    assert!(
+        !health.calls.iter().any(|(_, auth)| {
+            matches!(auth, EndpointAuth::Token { token } if token == colliding)
+        })
+    );
+    assert_no_credentials(&error.to_string());
+    let saved = Config::load(&path).unwrap();
+    assert_eq!(saved.endpoints.len(), 1);
+    assert_eq!(saved.endpoints[0].kind, EndpointKind::Cloudflare);
+}
+
+#[tokio::test]
+async fn a_same_named_vercel_endpoint_with_basic_auth_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut config = Config::default();
+    config
+        .endpoints
+        .push(proxy_pool_core::config::EndpointConfig {
+            id: "ep_0123456789abcdef".into(),
+            name: "vercel-demo".into(),
+            endpoint: "https://relay.example".into(),
+            kind: EndpointKind::Vercel,
+            capabilities: vec![Capability::Fetch],
+            auth: EndpointAuth::Basic {
+                user: "relay".into(),
+                pass: "synthetic-basic-pass".into(),
+            },
+            ..Default::default()
+        });
+    config.save(&path).unwrap();
+
+    let mut provider = FakeProvider::found();
+    let mut health = FakeHealth::new(204);
+    let error = deploy_vercel(&mut provider, &mut health, &path, &request())
+        .await
+        .expect_err("a credential form that cannot be reused must be rejected");
+
+    assert!(matches!(
+        error,
+        DeployError::EndpointCredentialConflict { .. }
+    ));
+    assert!(provider.calls.is_empty());
+    assert!(provider.env_writes.is_empty());
+    assert!(health.calls.is_empty());
+    assert_eq!(endpoint_count(&path), 1);
+}
+
+#[tokio::test]
+async fn a_deployment_url_for_another_project_is_rejected_even_with_a_matching_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = temp_config(&dir);
+    let mut provider = FakeProvider::found();
+    provider.polls = VecDeque::from([Ok(ready("https://other-project.vercel.app", "prj_demo"))]);
+    let mut health = FakeHealth::new(204);
+
+    let error = deploy_vercel(&mut provider, &mut health, &config, &request())
+        .await
+        .expect_err("a URL for another project must fail");
+
+    assert!(matches!(error, DeployError::ProjectMismatch { .. }));
+    assert!(
+        health.calls.is_empty(),
+        "no credential may be sent to the other project"
+    );
+    assert_eq!(endpoint_count(&config), 0);
+}
+
+#[tokio::test]
+async fn a_deployment_reporting_another_project_name_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = temp_config(&dir);
+    let mut provider = FakeProvider::found();
+    let mut reported = ready("https://demo-abc.vercel.app", "prj_demo");
+    reported.project_name = Some("other-project".into());
+    provider.polls = VecDeque::from([Ok(reported)]);
+    let mut health = FakeHealth::new(204);
+
+    let error = deploy_vercel(&mut provider, &mut health, &config, &request())
+        .await
+        .expect_err("an inconsistent project name must fail");
+
+    assert!(matches!(error, DeployError::ProjectMismatch { .. }));
+    assert!(health.calls.is_empty());
+    assert_eq!(endpoint_count(&config), 0);
+}
+
+#[tokio::test]
 async fn repeated_deploy_reuses_the_endpoint_id() {
     let dir = tempfile::tempdir().unwrap();
     let config = temp_config(&dir);
@@ -554,22 +774,36 @@ async fn repeated_deploy_reuses_the_endpoint_id() {
 
     let mut second = FakeProvider::found();
     second.polls = VecDeque::from([Ok(ready("https://demo-def.vercel.app", "prj_demo"))]);
-    let second_report = deploy_vercel(&mut second, &mut health, &config, &request())
+    // A fresh request credential: the run must reuse the one already stored,
+    // not the one supplied for this invocation.
+    let mut second_request = request();
+    second_request.relay_token = "second-run-request-credential-synthetic-value".into();
+    let second_report = deploy_vercel(&mut second, &mut health, &config, &second_request)
         .await
         .expect("second deploy succeeds");
 
     assert_eq!(first_report.endpoint_id, second_report.endpoint_id);
     assert!(!first_report.updated);
     assert!(second_report.updated);
+    let first_token = first.env_write("MAGPIE_RELAY_TOKEN").1.clone();
+    let second_token = second.env_write("MAGPIE_RELAY_TOKEN").1.clone();
     assert!(
-        first.env_write("MAGPIE_RELAY_TOKEN").1 == second.env_write("MAGPIE_RELAY_TOKEN").1,
-        "the repeated upsert must carry the same credential"
+        first_token == second_token,
+        "the repeated upsert must reuse the stored credential"
+    );
+    assert!(
+        second_token != second_request.relay_token,
+        "the request credential is ignored when one is already stored"
     );
     let saved = Config::load(&config).unwrap();
     assert_eq!(saved.endpoints.len(), 1, "no duplicate endpoint");
     assert_eq!(saved.endpoints[0].id, first_report.endpoint_id);
     assert_eq!(saved.endpoints[0].capabilities, vec![Capability::Fetch]);
     assert_eq!(saved.endpoints[0].endpoint, "https://demo-def.vercel.app");
+    assert!(
+        matches!(&saved.endpoints[0].auth, EndpointAuth::Token { token } if token == &first_token),
+        "the stored endpoint keeps the reused credential"
+    );
 }
 
 #[tokio::test]

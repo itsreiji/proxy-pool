@@ -67,6 +67,9 @@ pub struct Deployment {
     /// The deployment hostname, with or without a scheme.
     pub url: Option<String>,
     pub project_id: Option<String>,
+    /// The project name the provider reports for this deployment, when the
+    /// response includes it.
+    pub project_name: Option<String>,
     pub ready_state: ReadyState,
 }
 
@@ -338,6 +341,17 @@ fn deployment_from_json(body: &[u8]) -> Result<Deployment, DeployError> {
             .get("projectId")
             .and_then(|value| value.as_str())
             .map(str::to_string),
+        project_name: value
+            .get("project")
+            .and_then(|project| project.get("name"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                value
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            }),
         ready_state,
     })
 }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use proxy_pool_core::{
-    config::{Config, EndpointAuth},
+    config::{Config, EndpointAuth, EndpointKind},
     fetch::OriginPolicy,
 };
 use rand::{RngExt, distr::Alphanumeric};
@@ -120,12 +120,12 @@ where
     request.validate()?;
 
     // Read-only: an existing endpoint with this name keeps its id and token,
-    // so a repeated run upserts the same protected values.
+    // so a repeated run upserts the same protected values. A collision that
+    // cannot be reused is rejected before any provider mutation or probe.
     let existing = existing_endpoint(config_path, request)?;
-    let relay_token = match existing {
-        Some(EndpointAuth::Token { token }) if !token.is_empty() => token,
-        _ => request.relay_token.clone(),
-    };
+    let relay_token = existing
+        .and_then(|endpoint| endpoint.relay_token)
+        .unwrap_or_else(|| request.relay_token.clone());
 
     let project = match provider.get_project(&request.project).await? {
         Some(project) => project,
@@ -155,7 +155,10 @@ where
 
     let deployment = provider
         .create_deployment(DeploymentRequest {
-            project: request.project.clone(),
+            // The documented body requires the project name; there is no
+            // verified project-id field. Use the canonical name returned by
+            // the lookup and validate the deployment identity afterwards.
+            project: project.name.clone(),
             files: template::files(),
             target: EnvTarget::Production,
         })
@@ -163,9 +166,9 @@ where
 
     // Identity is checked on every polled view, before any credential reaches
     // the deployment URL. TLS validity alone does not establish the project.
-    let deployment = wait_until_ready(provider, request, deployment, &project.id).await?;
+    let deployment = wait_until_ready(provider, request, deployment, &project).await?;
 
-    let endpoint_url = deployment_url(&deployment)?;
+    let endpoint_url = deployment_url(&deployment, &project.name)?;
     let auth = EndpointAuth::Token {
         token: relay_token.clone(),
     };
@@ -194,30 +197,44 @@ where
     })
 }
 
+struct ExistingEndpoint {
+    relay_token: Option<String>,
+}
+
 fn existing_endpoint(
     config_path: &Path,
     request: &DeployRequest,
-) -> Result<Option<EndpointAuth>, DeployError> {
-    let config = Config::load(config_path).map_err(|error| DeployError::RegistrationFailed {
-        deployment_id: String::new(),
-        reason: error.to_string(),
+) -> Result<Option<ExistingEndpoint>, DeployError> {
+    let config = Config::load(config_path).map_err(|error| DeployError::ConfigLoad {
+        reason: format!("{}: {error}", config_path.display()),
     })?;
     let name = request
         .endpoint_name
         .clone()
         .unwrap_or_else(|| crate::deploy::registration::default_endpoint_name(&request.project));
-    Ok(config
+    let Some(endpoint) = config
         .endpoints
         .iter()
         .find(|endpoint| endpoint.name.eq_ignore_ascii_case(&name))
-        .map(|endpoint| endpoint.auth.clone()))
+    else {
+        return Ok(None);
+    };
+    if endpoint.kind != EndpointKind::Vercel {
+        return Err(DeployError::EndpointNameConflict { name });
+    }
+    match &endpoint.auth {
+        EndpointAuth::Token { token } if !token.is_empty() => Ok(Some(ExistingEndpoint {
+            relay_token: Some(token.clone()),
+        })),
+        _ => Err(DeployError::EndpointCredentialConflict { name }),
+    }
 }
 
 async fn wait_until_ready<P>(
     provider: &mut P,
     request: &DeployRequest,
     deployment: Deployment,
-    project_id: &str,
+    project: &crate::deploy::vercel::api::Project,
 ) -> Result<Deployment, DeployError>
 where
     P: Provider,
@@ -226,7 +243,7 @@ where
     let deadline = started + request.readiness_timeout;
     let mut deployment = deployment;
     loop {
-        check_identity(&deployment, project_id)?;
+        check_identity(&deployment, project)?;
         match deployment.ready_state {
             ReadyState::Ready => return Ok(deployment),
             state if state.is_terminal_failure() => {
@@ -262,8 +279,20 @@ where
     }
 }
 
-fn check_identity(deployment: &Deployment, project_id: &str) -> Result<(), DeployError> {
-    if deployment.project_id.as_deref() != Some(project_id) {
+fn check_identity(
+    deployment: &Deployment,
+    project: &crate::deploy::vercel::api::Project,
+) -> Result<(), DeployError> {
+    if deployment.project_id.as_deref() != Some(project.id.as_str()) {
+        return Err(DeployError::ProjectMismatch {
+            deployment_id: deployment.id.clone(),
+        });
+    }
+    // The provider reports the project name alongside the id in the full
+    // deployment view. An inconsistent pair is rejected rather than trusted.
+    if let Some(name) = &deployment.project_name
+        && !name.eq_ignore_ascii_case(&project.name)
+    {
         return Err(DeployError::ProjectMismatch {
             deployment_id: deployment.id.clone(),
         });
@@ -271,8 +300,9 @@ fn check_identity(deployment: &Deployment, project_id: &str) -> Result<(), Deplo
     Ok(())
 }
 
-/// Normalizes the deployment URL and requires a public HTTPS host.
-fn deployment_url(deployment: &Deployment) -> Result<String, DeployError> {
+/// Normalizes the deployment URL and requires a public HTTPS host belonging to
+/// the expected project.
+fn deployment_url(deployment: &Deployment, project_name: &str) -> Result<String, DeployError> {
     let raw = deployment
         .url
         .as_deref()
@@ -300,16 +330,38 @@ fn deployment_url(deployment: &Deployment) -> Result<String, DeployError> {
             deployment_id: deployment.id.clone(),
         });
     }
-    // The generated deployment URL is under Vercel's own domain. A response
-    // naming any other host is not trusted with an endpoint credential, even
-    // when its TLS certificate is valid.
-    let host = url.host_str().unwrap_or_default();
-    if host != "vercel.app" && !host.ends_with(".vercel.app") {
+    // The generated deployment URL is a subdomain of Vercel's own domain. The
+    // apex is never a deployment, and any other host is not trusted with an
+    // endpoint credential even when its TLS certificate is valid.
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "vercel.app" || !host.ends_with(".vercel.app") {
         return Err(DeployError::InvalidDeploymentUrl {
             deployment_id: deployment.id.clone(),
         });
     }
+    // Project names are sanitized into hostnames by the provider, so only
+    // apply the prefix rule to plain DNS labels. `<project>.vercel.app` and
+    // `<project>-<hash>-<team>.vercel.app` are the documented generated forms.
+    if is_dns_label(project_name) {
+        let name = project_name.to_ascii_lowercase();
+        if host != format!("{name}.vercel.app") && !host.starts_with(&format!("{name}-")) {
+            return Err(DeployError::ProjectMismatch {
+                deployment_id: deployment.id.clone(),
+            });
+        }
+    }
     Ok(url.origin().ascii_serialization())
+}
+
+fn is_dns_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value.is_ascii()
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 async fn probe_until_healthy<H>(

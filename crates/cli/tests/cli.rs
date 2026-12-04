@@ -338,7 +338,7 @@ fn deploy_vercel_reads_the_token_from_stdin_without_echoing_it() {
         "the provider token must never be printed"
     );
     assert!(
-        stderr.contains("cannot read") || stderr.contains("registration"),
+        stderr.contains("cannot load local config") || stderr.contains("cannot read"),
         "the run stops at the missing config before any provider call: {stderr}"
     );
 }

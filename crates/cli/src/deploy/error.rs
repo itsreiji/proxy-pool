@@ -59,6 +59,12 @@ pub enum DeployError {
     )]
     EndpointNameConflict { name: String },
     #[error(
+        "endpoint '{name}' uses a credential form this command cannot safely reuse; refusing to overwrite it"
+    )]
+    EndpointCredentialConflict { name: String },
+    #[error("cannot load local config: {reason}")]
+    ConfigLoad { reason: String },
+    #[error(
         "remote deployment {deployment_id} was verified but local registration failed: {reason}"
     )]
     RegistrationFailed {

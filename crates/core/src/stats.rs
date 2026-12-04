@@ -40,7 +40,7 @@ impl EndpointStats {
         self.in_flight.load(Ordering::Relaxed)
     }
 
-    /// Marks the start of one attempt: one more in flight, one more attempt.
+    /// Starts an attempt: `in_flight` and `attempts` increment.
     pub fn begin(&self) {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         self.attempts.fetch_add(1, Ordering::Relaxed);
@@ -107,5 +107,71 @@ impl EndpointStats {
             NO_SAMPLE => None,
             sample => Some(sample),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_is_none_before_any_sample() {
+        assert_eq!(EndpointStats::new().latency_ms(), None);
+    }
+
+    #[test]
+    fn first_sample_seeds_the_ewma() {
+        let stats = EndpointStats::new();
+        stats.record_success(100);
+        assert_eq!(stats.latency_ms(), Some(100));
+    }
+
+    #[test]
+    fn later_samples_fold_into_the_ewma() {
+        let stats = EndpointStats::new();
+        stats.record_success(100);
+        stats.record_success(200);
+        // (100 * 3 + 200) / 4
+        assert_eq!(stats.latency_ms(), Some(125));
+        stats.record_success(0);
+        // (125 * 3 + 0) / 4 = 93.75, truncated
+        assert_eq!(stats.latency_ms(), Some(93));
+    }
+
+    #[test]
+    fn in_flight_increments_on_begin_and_saturates_at_zero() {
+        let stats = EndpointStats::new();
+        assert_eq!(stats.in_flight(), 0);
+        stats.begin();
+        stats.begin();
+        assert_eq!(stats.in_flight(), 2);
+        stats.end();
+        assert_eq!(stats.in_flight(), 1);
+        stats.end();
+        assert_eq!(stats.in_flight(), 0);
+        stats.end();
+        assert_eq!(stats.in_flight(), 0, "an extra end must not underflow");
+    }
+
+    #[test]
+    fn attempts_increment_on_begin() {
+        let stats = EndpointStats::new();
+        assert_eq!(stats.attempts(), 0);
+        stats.begin();
+        assert_eq!(stats.attempts(), 1);
+        stats.begin();
+        assert_eq!(stats.attempts(), 2);
+        stats.end();
+        assert_eq!(stats.attempts(), 2, "end does not change the attempt count");
+    }
+
+    #[test]
+    fn successes_and_failures_are_counted() {
+        let stats = EndpointStats::new();
+        stats.record_success(10);
+        stats.record_success(20);
+        stats.record_failure();
+        assert_eq!(stats.successes(), 2);
+        assert_eq!(stats.failures(), 1);
     }
 }

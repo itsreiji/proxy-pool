@@ -13,7 +13,7 @@ pub struct Registry {
 }
 
 /// What a client resolves to.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution<'a> {
     /// A binding selected this enabled pool.
     Bound(&'a PoolConfig),
@@ -22,10 +22,6 @@ pub enum Resolution<'a> {
     /// Pools are configured and none is usable; the caller must fail closed.
     Unbound,
 }
-
-// PoolConfig only derives PartialEq (all its fields are equality-safe: no
-// floats), so the marker impl is written here instead of being derived.
-impl Eq for Resolution<'_> {}
 
 impl Registry {
     pub fn from_config(cfg: &Config) -> Self {

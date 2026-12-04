@@ -216,7 +216,7 @@ impl Default for EndpointAuth {
 }
 
 /// A named group of endpoints selected by one [`Strategy`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PoolConfig {
     pub id: String,
@@ -227,7 +227,7 @@ pub struct PoolConfig {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PoolMember {
     /// Referenced endpoint id.
@@ -238,7 +238,7 @@ pub struct PoolMember {
 }
 
 /// Binds a client (a listener id, or `*`) to an ordered list of pools.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BindingConfig {
     pub client: String,

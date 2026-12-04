@@ -4,7 +4,7 @@
 | --- | --- |
 | Document | Software Requirement Specification |
 | Product | proxy-pool |
-| Status | Baseline for M1/M2 behavior and planned M3 to M7 scope |
+| Status | Baseline for M1-M3 behavior and planned M4-M7 scope |
 | Sources | `docs/PLAN.md`, `docs/relay.md`, `DESIGN.md`, `AGENTS.md` |
 
 ## 1. Purpose and conventions
@@ -12,7 +12,7 @@
 This document states functional requirements (FR-xxx) and non-functional requirements (NFR-xxx) for proxy-pool. IDs are stable and grouped by subsystem; each subsystem heading cites the PLAN section it traces to.
 
 - Priority: must (required for the milestone to ship), should (expected, may slip with a recorded reason), may (optional).
-- Status: implemented (present in the tree at M1/M2) or planned (M3 to M7).
+- Status: implemented (present in the tree at M1-M3) or planned (M4 to M7).
 - Verification: test (automated unit or integration), inspection (code, config, or document review), manual check (real client or provider, recorded in `docs/verification.md`).
 
 "Implemented" describes the current tree, not the whole documented design. Planned requirements are not behavior claims.
@@ -33,7 +33,7 @@ This document states functional requirements (FR-xxx) and non-functional require
 | FR-010 | Strip hop-by-hop, proxy, and connection headers from forwarded absolute-form requests. | must | implemented | inspection |
 | FR-011 | Route plain HTTP requests through a fetch-capable relay when the selected pool provides one. | should | planned M4 | test |
 | FR-012 | Return 400 for requests that are neither CONNECT nor absolute-form. | must | implemented | inspection |
-| FR-013 | When a CONNECT's selected pool has no tunnel-capable endpoint, fail with an explicit error instead of hanging. | must | planned M3 | test |
+| FR-013 | When a CONNECT's selected pool has no tunnel-capable endpoint, fail with an explicit error instead of hanging. | must | implemented | test (`vercel_only_pool_is_rejected`) |
 
 ## 3. Relay tunnel (PLAN section 5, `docs/relay.md`)
 
@@ -55,17 +55,17 @@ This document states functional requirements (FR-xxx) and non-functional require
 
 | ID | Requirement | Priority | Status | Verification |
 | --- | --- | --- | --- | --- |
-| FR-040 | Model endpoints with stable `ep_` ids, case-insensitive unique names, kind cloudflare or vercel, URL, capabilities, token or basic auth, allowed origins, enabled, timeout, retries, concurrency, and health interval. | must | planned M3 | test |
-| FR-041 | Model pools with `pool_` ids, strategy, sticky window (default 30 minutes), weighted members, and enabled. | must | planned M3 | test |
-| FR-042 | Model bindings from a client or listener id to ordered pool ids, with a legacy fallback flag. | must | planned M3 | test |
-| FR-043 | Support the strategies round-robin, random, least-used, weighted, sticky, latency, and session, subject to the open decision on the first-release subset. | should | planned M3 | test |
-| FR-044 | Select only enabled, healthy, capability-matching endpoints, with at most 8 attempts. | must | planned M3 | test |
-| FR-045 | Fail closed: a missing, disabled, or unusable bound pool never becomes a direct connection. | must | planned M3 | test |
-| FR-046 | Retry only pre-egress failures; never replay an ambiguous relay failure, a streamed partial reply, or a non-replayable request. | must | planned M3 | test |
-| FR-047 | Enforce a whole-request deadline per endpoint (default 20 seconds) covering connect, headers, and body reads. | must | planned M3 | test |
-| FR-048 | Monitor health with an immediate pass then an interval with backoff; statuses are unknown, healthy, dead; health never flips enabled. | must | planned M3 | test |
-| FR-049 | Cap concurrency per endpoint (default 32). | must | planned M3 | test |
-| FR-050 | Keep a target host or client session on one endpoint for the sticky window. | should | planned M3 | test |
+| FR-040 | Model endpoints with stable `ep_` ids, case-insensitive unique names, kind cloudflare or vercel, URL, capabilities, token or basic auth, allowed origins, enabled, timeout, retries, concurrency, and health interval. | must | implemented | test (`pool_config_defaults_load`, `full_pool_toml_loads_and_validates`) |
+| FR-041 | Model pools with `pool_` ids, strategy, sticky window (default 30 minutes), weighted members, and enabled. | must | implemented | test (`full_pool_config_roundtrips`, `pool_member_weight_must_be_positive`) |
+| FR-042 | Model bindings from a client or listener id to ordered pool ids, with a legacy fallback flag. | must | implemented | test (`binding_clients_must_be_unique`, `exact_binding_wins_over_wildcard`) |
+| FR-043 | Support the strategies round-robin, random, least-used, weighted, sticky, latency, and session, subject to the open decision on the first-release subset. | should | implemented | test (`round_robin_cycles_through_candidates`, `random_always_returns_a_candidate`, `least_used_prefers_the_lowest_in_flight_and_round_robins_ties`, `weighted_never_picks_a_zero_weight_member`, `latency_prefers_the_lowest_sample`, `sticky_keeps_a_target_for_the_window_and_expires`, `session_is_stable_per_client_and_independent_across_clients`) |
+| FR-044 | Select only enabled, healthy, capability-matching endpoints, with at most 8 attempts. | must | implemented | test (`dead_endpoint_is_skipped`, `vercel_only_pool_is_rejected`, `all_endpoints_refusing_is_502`) |
+| FR-045 | Fail closed: a missing, disabled, or unusable bound pool never becomes a direct connection. | must | implemented | test (`no_binding_with_pools_is_502_and_never_direct`, `legacy_fallback_connects_directly`) |
+| FR-046 | Retry only pre-egress failures; never replay an ambiguous relay failure, a streamed partial reply, or a non-replayable request. | must | implemented | test (`fails_over_to_the_second_endpoint`), inspection (no replay after `WsTunnel::open` succeeds) |
+| FR-047 | Enforce a whole-request deadline per endpoint (default 20 seconds) covering connect, headers, and body reads. | must | planned | test |
+| FR-048 | Monitor health with an immediate pass then an interval with backoff; statuses are unknown, healthy, dead; health never flips enabled. | must | implemented | test (`backoff_doubles_until_it_caps`, `probes_each_endpoint_immediately_with_interval_and_backoff`) |
+| FR-049 | Cap concurrency per endpoint (default 32). | must | implemented | test (`max_concurrent_serializes_tunnels`) |
+| FR-050 | Keep a target host or client session on one endpoint for the sticky window. | should | implemented | test (`sticky_keeps_a_target_for_the_window_and_expires`, `session_is_stable_per_client_and_independent_across_clients`) |
 | FR-051 | Create Vercel endpoints as fetch only, label them in the UI, and skip them for CONNECT. | must | planned M4 | test |
 
 ## 5. Web UI and auth (PLAN sections 6, 7, `DESIGN.md`)
@@ -88,7 +88,7 @@ This document states functional requirements (FR-xxx) and non-functional require
 | ID | Requirement | Priority | Status | Verification |
 | --- | --- | --- | --- | --- |
 | FR-070 | Load TOML schema 1 with `[web]`, `[proxy]`, `[relay]`, defaults for absent fields, and rejection of unknown fields. | must | implemented | test |
-| FR-071 | Support `[[endpoints]]`, `[[pools]]`, and `[[bindings]]` arrays. | must | planned M3 | test |
+| FR-071 | Support `[[endpoints]]`, `[[pools]]`, and `[[bindings]]` arrays. | must | implemented | test (`full_pool_toml_loads_and_validates`, `m2_toml_without_pool_arrays_still_loads`) |
 | FR-072 | Resolve the config from `--config`, else `XDG_CONFIG_HOME`, else `~/.config/proxy-pool/config.toml`. | must | implemented | inspection |
 | FR-073 | Write atomically (temp file plus rename) with 0600 on the file and 0700 on the directory; warn when a loaded file is more permissive. | must | implemented | test |
 | FR-074 | Reject unsupported schema versions with the found and expected values. | must | implemented | test |
@@ -116,10 +116,10 @@ This document states functional requirements (FR-xxx) and non-functional require
 
 | ID | Requirement | Priority | Status | Verification |
 | --- | --- | --- | --- | --- |
-| FR-090 | Apply the whole-request timeout, pre-egress-only retries, and the 8-attempt selection bound. | must | planned M3 | test |
+| FR-090 | Apply the whole-request timeout, pre-egress-only retries, and the 8-attempt selection bound. | must | implemented | test (`one_shared_setup_budget_bounds_all_attempts`, `all_endpoints_refusing_is_502`) |
 | FR-091 | Cap concurrency per listener (default 512). | must | implemented | inspection |
 | FR-092 | Support graceful shutdown with connection drain. | must | implemented | inspection |
-| FR-093 | Run the health monitor with backoff and the unknown, healthy, dead statuses. | must | planned M3 | test |
+| FR-093 | Run the health monitor with backoff and the unknown, healthy, dead statuses. | must | implemented | test (`probes_each_endpoint_immediately_with_interval_and_backoff`, `backoff_doubles_until_it_caps`) |
 | FR-094 | Emit structured logs through tracing with an environment filter. | should | implemented | inspection |
 | FR-095 | Offer an optional JSON log format. | should | planned | inspection |
 
@@ -148,7 +148,7 @@ This document states functional requirements (FR-xxx) and non-functional require
 | NFR-009 | WCAG AA contrast in both themes and complete keyboard operation. | must | planned M5 | manual check |
 | NFR-010 | One binary with the embedded UI. | should | planned M5 | inspection |
 | NFR-011 | Structured logs with levels and secret redaction. | should | implemented | inspection |
-| NFR-012 | README, PLAN, relay, and verification docs stay current with shipped behavior. Not met today: `docs/PLAN.md` still says no code yet and `README.md` links only the M1 plan. | should | planned | inspection |
+| NFR-012 | README, PLAN, relay, and verification docs stay current with shipped behavior (M3 reconciled the PLAN status line and the README plan links; later milestones update theirs as they ship). | should | planned | inspection |
 | NFR-013 | No secret appears in API reads. | must | planned M5 | test |
 | NFR-014 | Ship a systemd unit example. | should | planned M7 | inspection |
 

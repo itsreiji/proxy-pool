@@ -1,6 +1,6 @@
 # Test plan
 
-Scope: how proxy-pool is tested today (M1, M2) and what each later milestone adds. The project spec is `docs/PLAN.md` section 11; this file turns it into a plan a contributor or operator can run.
+Scope: how proxy-pool is tested today (M1-M3) and what each later milestone adds. The project spec is `docs/PLAN.md` section 11; this file turns it into a plan a contributor or operator can run.
 
 ## Strategy and levels
 
@@ -14,11 +14,17 @@ Tests assert behavior and bounded timeouts, never throughput or benchmark number
 
 ## What exists today
 
-The workspace has four members: `proxy-pool-core`, `proxy-pool-proxy`, `proxy-pool-transport` and `proxy-pool-cli` (`Cargo.toml`). The pool engine, fetch relay and web UI are Planned (M3-M5), so no suite covers them.
+The workspace has four members: `proxy-pool-core`, `proxy-pool-proxy`, `proxy-pool-transport` and `proxy-pool-cli` (`Cargo.toml`). The fetch relay and web UI are Planned (M4-M5), so no suite covers them.
 
 ### core
 
-`crates/core/src/config.rs` unit tests cover: the default config validates; a non-loopback proxy bind needs a password; the HTTPS listener needs cert and key; at least one listener must be enabled; an unknown schema is rejected; TOML roundtrip; relay defaults, URL validation (scheme, host, embedded credentials, query, fragment), timeout floor, username/password pairing, M1 configs without `[relay]`; relay `Debug` redaction; 0600 on a preexisting temp file.
+`crates/core/src/config.rs` unit tests cover: the default config validates; a non-loopback proxy bind needs a password; the HTTPS listener needs cert and key; at least one listener must be enabled; an unknown schema is rejected; TOML roundtrip; relay defaults, URL validation (scheme, host, embedded credentials, query, fragment), timeout floor, username/password pairing, M1 configs without `[relay]`; relay `Debug` redaction; 0600 on a preexisting temp file. Pool config tests cover defaults, an M2 TOML file without the pool arrays, full roundtrip, endpoint auth `Debug` redaction, and every validation rule (id prefixes and uniqueness, case-insensitive names, HTTPS URL without credentials/query/fragment, non-empty capabilities, Vercel fetch-only, auth fields, timeout/concurrency/health/retry limits, member references and weights, binding references and duplicate clients).
+
+`crates/core/src/pool.rs` unit tests cover binding resolution: exact over `*`, disabled pool fall-through, all-disabled `Unbound`, legacy fallback only when no pool is usable, missing pool ids skipped, member ordering, and generated id shape.
+
+`crates/core/src/strategy.rs` and `stats.rs` unit tests cover all seven strategies (round-robin per pool, random, least-used with round-robin ties, weighted with zero-weight exclusion, latency with fallback, sticky window expiry, session per client), the bounded sticky map, EWMA latency, in-flight and attempt counters.
+
+`crates/core/src/health.rs` unit tests cover backoff 1, 2, 4, 8, 10, 10 intervals, success reset with latency, immediate dead on failure, and unknown/healthy/dead usability.
 
 `crates/core/src/auth.rs` unit tests cover password hashing then verification, malformed hashes, Basic parsing (a password may contain a colon, bad headers are rejected), and constant-time comparison including length edge cases.
 
@@ -38,7 +44,13 @@ The workspace has four members: `proxy-pool-core`, `proxy-pool-proxy`, `proxy-po
 
 `crates/proxy/tests/relay_connect.rs`: CONNECT through a fake Worker echoes; a Worker refusal is 502; relay disabled falls back to direct TCP.
 
+`crates/proxy/tests/pool_connect.rs` (self-contained fake Workers that also answer health probes): failover to the second endpoint, all endpoints refusing is 502, an unbound client with pools configured is 502 with no direct connection, legacy fallback connects directly, a fetch-only pool is rejected, a dead endpoint is skipped, `max_concurrent = 1` serializes tunnels, an unanswered handshake is 504 at the endpoint timeout, one shared setup budget bounds all attempts, absolute-form fails closed with a bound pool and when unbound, round-robin alternates endpoints, sticky keeps a target on one endpoint, and the M2 relay path still works.
+
+`crates/proxy/src/health.rs` unit tests cover the monitor: an immediate probe, the interval and backoff, healthy then dead transitions, the shutdown signal, and the endpoint config staying unchanged.
+
 ### transport
+
+`crates/transport/src/health.rs` unit tests cover the HTTP probe: `HEAD /health` with token and with Basic auth, a 500 returned as its status, a URL ending in `/health` probed once, a malformed status line, a silent server timing out, an oversized response head rejected, and an https probe to a closed port reported as an I/O error.
 
 `crates/transport/tests/ws_tunnel.rs` (with `tests/common/mod.rs`, a fake Worker): URL normalization and rejection; open and echo with handshake fields (`version`, `host`, `port`, hex nonce); wrong token; Basic auth; version mismatch message; target rejected; handshake timeout; 2 MiB streaming; partial reads return the frame remainder; wss TLS is compiled in; ping is answered with pong; text after the handshake is ignored; shutdown sends close.
 
@@ -48,13 +60,12 @@ The workspace has four members: `proxy-pool-core`, `proxy-pool-proxy`, `proxy-po
 
 ### Worker
 
-`workers/cloudflare-tunnel/test/worker.test.mjs` runs with `npm test` (Node 22, no npm install): no credentials configured is 403; missing auth is 401; token wrong/right; Basic wrong (407) and right; version mismatch; oversized handshake; private and metadata targets rejected without connecting; `isPublicTarget` for IPv4, IPv6, CGNAT, ULA, mapped and NAT64 forms; non-canonical numeric IPv4; happy-path echo; 1 MiB streaming in order.
+`workers/cloudflare-tunnel/test/worker.test.mjs` runs with `npm test` (Node 22, no npm install): no credentials configured is 403; missing auth is 401; token wrong/right; Basic wrong (407) and right; `HEAD /health` with token and Basic is 204 with an empty body, a wrong token is 401, a wrong Basic password is 407, no credential is 403, `POST /health` is 405, and `HEAD /tunnel` keeps its method check; version mismatch; oversized handshake; private and metadata targets rejected without connecting; `isPublicTarget` for IPv4, IPv6, CGNAT, ULA, mapped, NAT64 and non-canonical numeric forms; happy-path echo; 1 MiB streaming in order.
 
 The harness fakes the runtime and backs `connect()` with `node:net`; `echo.test` resolves only in the shim, and the Worker has no bypass flag.
 
 ## Planned tests by milestone
 
-- M3 (pool core): strategy selection for every strategy, sticky/session windows, bounded attempts, health status transitions and backoff, failover on pre-egress failure, no replay after an ambiguous failure, concurrency caps, whole-request timeout, binding priority and fail-closed behavior.
 - M4 (fetch relay and Vercel): fetch request shaping (`x-relay-target`, path, header stripping), redirects not followed, SSRF refusal, Vercel fetch-only capability gating, CONNECT with no tunnel endpoint fails explicitly.
 - M5 (UI): server functions and API via `tower::ServiceExt`, JWT login and rate limit, `dx build` in CI, browser smoke test of the bundle.
 - M6 (SOCKS5, HTTPS, traffic): SOCKS5 CONNECT and RFC 1929 auth, HTTPS listener with a test cert, traffic counters, log redaction and export.
@@ -85,7 +96,7 @@ Manual checks that need a real client or provider are in `docs/verification.md`;
 
 ## Flakiness policy
 
-Timing-sensitive suites are `forward.rs` (504 after a 1s connect timeout), `connect.rs` (shutdown drain with 2s and 5s bounds), `relay_connect.rs` and `ws_tunnel.rs` (10s waits). Rules:
+Timing-sensitive suites are `forward.rs` (504 after a 1s connect timeout), `connect.rs` (shutdown drain with 2s and 5s bounds), `relay_connect.rs`, `pool_connect.rs` (concurrency window and shared setup budget), the proxy health monitor tests, the transport health probe tests and `ws_tunnel.rs` (10s waits). Rules:
 
 - Every wait has an upper bound; a failure prints the elapsed time where possible.
 - Tests bind port 0 and never share a fixed port.
@@ -106,7 +117,7 @@ Timing-sensitive suites are `forward.rs` (504 after a 1s connect timeout), `conn
 
 - Every milestone: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` green; the Worker harness green when the Worker changed; docs updated.
 - M1 and M2 are met: config, auth, HTTP proxy, relay tunnel and the Worker have the suites above.
-- M3: all strategies, health and failover covered, including the no-replay rule.
+- M3 is met: pool config and registry, all seven strategies, health, failover, fail-closed routing, per-endpoint concurrency and the shared setup budget are covered by the suites above.
 - M4: fetch relay and Vercel capability gating covered.
 - M5: UI API tests, `dx build` and a browser smoke test pass.
 - M6: SOCKS5, HTTPS and traffic detail covered.

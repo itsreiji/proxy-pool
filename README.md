@@ -11,4 +11,6 @@ independent: magpie is a reference, not a dependency.
 - UI design direction: [DESIGN.md](DESIGN.md)
 - Plans: [docs/superpowers/plans/](docs/superpowers/plans/)
   - [Foundation (M1)](docs/superpowers/plans/2026-12-04-foundation.md)
+  - [Cloudflare tunnel (M2)](docs/superpowers/plans/2026-12-04-m2-cloudflare-tunnel.md)
+  - [Pool core (M3)](docs/superpowers/plans/2026-12-04-m3-pool-core.md)
 - License: MIT OR Apache-2.0

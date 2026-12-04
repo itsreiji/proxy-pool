@@ -4,7 +4,7 @@
 | --- | --- |
 | Document | Product Requirement Document |
 | Product | proxy-pool |
-| Status | Describes implemented M1/M2 behavior and planned M3 to M7 scope |
+| Status | Describes implemented M1-M3 behavior and planned M4-M7 scope |
 | Product spec | `docs/PLAN.md` (sections referenced per item) |
 | UI direction | `DESIGN.md` |
 
@@ -37,13 +37,13 @@ magpie's official binary is the intended proxy client. The browser UI is for adm
 | --- | --- | --- |
 | M1 Foundation | Workspace crates core, proxy, transport, cli; config schema 1 load/save (0600, atomic); Argon2id hashing; HTTP proxy absolute-form and direct CONNECT; CLI init, run, check | Implemented M1 |
 | M2 Cloudflare tunnel | Worker template in `workers/cloudflare-tunnel`; WS tunnel; versioned handshake; CONNECT through one Worker | Implemented M2 |
-| M3 Pool core | Endpoints, pools, bindings; the strategy set (seven named, first-release subset open); health monitor; failover; concurrency; timeouts | Planned M3 |
+| M3 Pool core | Endpoints, pools, bindings; all seven strategies; health monitor; failover; per-endpoint concurrency; timeouts | Implemented M3 |
 | M4 Fetch relay and Vercel | `x-relay-target` / `x-relay-path` protocol; Vercel deploy; capability gating | Planned M4 |
 | M5 Web UI | Dioxus setup; login and JWT; pools page with traffic card and registry; deploy, test, and manage dialogs; listeners and bindings pages; embedded bundle | Planned M5 |
 | M6 SOCKS5, HTTPS, detail | SOCKS5 listener; HTTPS listener; traffic and log detail | Planned M6 |
 | M7 Packaging | Static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd unit | Planned M7 |
 
-The config surface in schema 1 is `[web]`, `[proxy]`, and `[relay]`. The `[[endpoints]]`, `[[pools]]`, and `[[bindings]]` arrays are planned for M3.
+The config surface in schema 1 is `[web]`, `[proxy]`, `[relay]`, and the `[[endpoints]]`, `[[pools]]`, and `[[bindings]]` arrays.
 
 ## 4. Implemented user flows
 
@@ -71,7 +71,7 @@ The config surface in schema 1 is `[web]`, `[proxy]`, and `[relay]`. The `[[endp
 `proxy-pool check [--config PATH]`
 
 - Validates the config and exits non-zero on failure.
-- Prints enabled listener lines, proxy and web bind addresses, `pool endpoints: 0` (a placeholder until M3), and the relay host and port or `relay: disabled`.
+- Prints enabled listener lines, proxy and web bind addresses, `pool endpoints: <n>`, `pools: <n>`, `bindings: <n>`, and the relay host and port or `relay: disabled`.
 - Never prints relay credentials or the full relay URL.
 
 ### 4.4 Proxy authentication
@@ -84,15 +84,16 @@ The config surface in schema 1 is `[web]`, `[proxy]`, and `[relay]`. The `[[endp
 ### 4.5 Proxy requests
 
 - CONNECT `host:port` (IPv6 in brackets) goes through the relay WS tunnel when `[relay] enabled`, otherwise through a direct TCP connection. Setup uses `connect_timeout_ms`, or the smaller of it and the relay timeout when relaying.
+- With `[[pools]]` configured, CONNECT is routed by binding: the client resolves to a pool, the pool selects one healthy tunnel-capable endpoint by its strategy, and the whole setup shares one `connect_timeout_ms` budget across at most 8 attempts. A missing, disabled, or unusable pool fails closed with 502; it never becomes a direct connection unless the binding sets `allow_legacy_fallback = true`.
 - Failures return 502 for an unreachable upstream or relay error, 504 for a timeout.
 - On success the proxy answers 200 and copies raw bytes both ways, logging byte counts when the tunnel closes.
-- Absolute-form HTTP requests are forwarded directly today, with hop-by-hop and proxy headers stripped. An https absolute-form URI is accepted but has no TLS connector, so it fails upstream. The fetch relay for these arrives in M4.
+- Absolute-form HTTP requests are forwarded directly today, with hop-by-hop and proxy headers stripped. An https absolute-form URI is accepted but has no TLS connector, so it fails upstream. When a pool binding is in effect they fail closed with 502 because the fetch relay arrives in M4.
 - Anything else gets 400 with "absolute-form request required".
 
 ### 4.6 Relay
 
 - `[relay]` holds enabled, URL, token or username/password, and `timeout_ms` (default 10000, minimum 1000).
-- The Worker accepts only `GET /tunnel` with a WebSocket upgrade, checks the credential before upgrading, and is never an open relay.
+- The Worker accepts only `GET /tunnel` with a WebSocket upgrade, checks the credential before upgrading, and is never an open relay. It also answers authenticated `HEAD /health` with 204 and an empty body; any other method on `/health` is 405.
 - The client sends a binary JSON handshake (version, host, port, nonce; at most 4096 bytes); the Worker enforces a 5 second handshake budget and the client waits up to `relay.timeout_ms`. The Worker replies with a text JSON `{"ok":true}` or an error code: version, handshake, target, or connect.
 - After `ok`, binary frames carry raw tunnel bytes both ways. See `docs/relay.md`.
 
@@ -119,7 +120,7 @@ The config surface in schema 1 is `[web]`, `[proxy]`, and `[relay]`. The `[[endp
 
 ## 7. Release plan
 
-Milestones ship in dependency order. M1 and M2 are complete in the repository. M3 (pool core) is next; M4 (fetch relay and Vercel) builds on it; M5 (UI) depends on M3; M6 (listeners and detail views) depends on M3; M7 packages the result. Each milestone leaves a working binary with its tests green. No release dates are committed in this document; implementation plans live under `docs/superpowers/plans/`.
+Milestones ship in dependency order. M1-M3 are complete in the repository. M4 (fetch relay and Vercel) is next; M5 (UI) depends on M3; M6 (listeners and detail views) depends on M3; M7 packages the result. Each milestone leaves a working binary with its tests green. No release dates are committed in this document; implementation plans live under `docs/superpowers/plans/`.
 
 ## 8. References
 

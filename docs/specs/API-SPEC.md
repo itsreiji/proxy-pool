@@ -1,8 +1,8 @@
 # API specification
 
-Status: proxy client API and Worker relay protocol implemented (M1, M2); CLI
+Status: proxy client API and Worker relay protocol implemented (M1-M3); CLI
 partly implemented; web API planned (M5). Planned behavior is labeled
-`Planned (M3-M7)` and is not available today.
+`Planned (M4-M7)` and is not available today.
 
 ## 1. Proxy client API (implemented)
 
@@ -52,6 +52,9 @@ Failure response:
 | `400 Bad Request` | `unsupported URI scheme\n` | Absolute-form scheme is not `http` or `https` |
 | `407 Proxy Authentication Required` | empty | Missing or bad credentials |
 | `502 Bad Gateway` | `bad gateway\n` | Upstream connect or request failed |
+| `502 Bad Gateway` | `no usable pool for this client\n` | Pools are configured and the client binding resolves to no usable pool |
+| `502 Bad Gateway` | `no tunnel-capable endpoint in pool\n` | The bound pool has no enabled, healthy endpoint with the tunnel capability |
+| `502 Bad Gateway` | `fetch relay is not available\n` | Absolute-form request while a pool binding is in effect (fetch relay is M4) |
 | `504 Gateway Timeout` | `gateway timeout\n` | Connect or request deadline expired |
 
 ### 1.4 Forwarding and CONNECT behavior
@@ -61,10 +64,11 @@ TCP connector. Hop-by-hop headers are stripped: tokens named by `Connection`,
 plus `Proxy-Authorization`, `Connection`, `TE`, `Trailer`, `Transfer-Encoding`,
 `Upgrade`, `Proxy-Connection` and `Keep-Alive`. The request up to the response
 headers is bounded by `connect_timeout_ms`; streamed body reads are not
-bounded (a whole-request deadline is Planned M3). No relay is used for absolute-form requests today; the
-fetch relay is `Planned (M4)`, and no TLS connector is configured, so an
-`https` absolute-form URI is accepted by the scheme check but is not given TLS
-by this client.
+bounded (a whole-request deadline covering body reads is still planned). With a
+pool binding in effect, absolute-form requests fail closed with 502. No relay is
+used for absolute-form requests today; the fetch relay is `Planned (M4)`, and
+no TLS connector is configured, so an `https` absolute-form URI is accepted by
+the scheme check but is not given TLS by this client.
 
 CONNECT authority parsing: `host:port`, with IPv6 literals bracketed
 (`[::1]:443`). The host must be non-empty and contain no whitespace or `/`; the
@@ -75,22 +79,36 @@ otherwise a direct `TcpStream`. A relay or TCP timeout is 504, any other
 failure is 502. After the 200 reply, bytes are copied in both directions until
 either side closes or shutdown is signalled.
 
+With `[[pools]]` configured, CONNECT is routed by binding
+(`resolve("http")`): a bound pool selects among its enabled, healthy,
+tunnel-capable members, sharing one `connect_timeout_ms` budget across at most
+8 attempts and at most `1 + max_retries` tries per endpoint. A failure before
+the Worker confirms the target may fail over; a confirmed tunnel is never
+replayed. An unbound or unusable pool is 502, never a direct connection, unless
+the binding sets `allow_legacy_fallback = true`. When no pools are configured
+the `[relay]` path above still applies. Absolute-form requests under a pool
+binding fail closed with 502 until the fetch relay (M4).
+
 ## 2. Worker relay protocol (implemented)
 
 ### 2.1 Endpoint and pre-upgrade responses
 
-Only `GET /tunnel` with a WebSocket upgrade is accepted.
+`GET /tunnel` with a WebSocket upgrade and `HEAD /health` are accepted.
 
 | Condition | Status | Headers | Body |
 | --- | --- | --- | --- |
-| Path is not `/tunnel` | `404` | none | `not found` |
-| Method is not GET | `405` | none | `method not allowed` |
+| Path is neither `/tunnel` nor `/health` | `404` | none | `not found` |
+| Method is not GET on `/tunnel`, or not HEAD on `/health` | `405` | none | `method not allowed` |
 | `Upgrade` is not `websocket` (case-insensitive) | `426` | `Upgrade: websocket` | `expected a websocket upgrade` |
+| `HEAD /health` with a valid credential | `204` | none | empty |
 | No credential binding configured | `403` | none | `relay credentials are not configured` |
 | `x-relay-auth` present but wrong or unconfigured | `401` | `x-relay-auth: required` | `unauthorized` |
 | Basic attempted but wrong or unconfigured | `407` | `Proxy-Authenticate: Basic realm="proxy-pool"` | `proxy authentication required` |
 | No auth header at all | `401` | `x-relay-auth: required` | `unauthorized` |
 | `Proxy-Authorization` with a non-Basic scheme | `401` | `x-relay-auth: required` | `unauthorized` |
+
+`/health` goes through the same `authorize` as `/tunnel`, so it answers the
+same 401/407/403 shapes; a successful probe is `204` with an empty body.
 
 ### 2.2 Credentials
 
@@ -175,7 +193,8 @@ remains a residual risk (`docs/relay.md`).
 ``cannot read <path>: <io>; run `proxy-pool init` first``.
 
 `check` output: `config OK: <path>`, one line per enabled listener
-(`http <bind>`, `https <bind>`, `socks5 <bind>`), `pool endpoints: 0` (hardcoded today),
+(`http <bind>`, `https <bind>`, `socks5 <bind>`), `pool endpoints: <n>`,
+`pools: <n>`, `bindings: <n>` (counts from the loaded config),
 `proxy bind:`, `web bind:`, and one relay line: `relay: <host>:<port>
 (tunnel)`, `relay: <host> (tunnel)`, `relay: disabled`, or, as a defensive
 branch, `relay: invalid url (tunnel)` (unreachable through the CLI because
@@ -184,7 +203,7 @@ config validation rejects the URL first). Credentials are never printed.
 Exit codes: 0 on success; 1 on failure, with `proxy-pool: <error>` on stderr.
 Logging uses `RUST_LOG` through `EnvFilter`, default `info`.
 
-### 3.2 Planned (M3-M7)
+### 3.2 Planned (M4-M7)
 
 | Command | Purpose |
 | --- | --- |

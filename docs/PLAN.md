@@ -1,6 +1,6 @@
 # proxy-pool - concrete implementation plan
 
-Status: draft for review. No code yet.
+Status: M1-M3 implemented and tested (foundation, Cloudflare tunnel, pool core); M4-M7 planned.
 
 ## 1. Goal
 

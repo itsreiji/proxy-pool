@@ -1,6 +1,6 @@
 # Database design document (DDD)
 
-Status: schema 1 implemented (M1, M2); pool entities planned (M3-M7).
+Status: schema 1 implemented (M1-M3); remaining entities planned (M4-M7).
 
 ## There is no database
 
@@ -28,7 +28,8 @@ reader therefore sees a complete old or new file, never a partial write.
 Load-time validation rejects: an unknown schema, no enabled proxy listener, an
 empty proxy or web username, a non-loopback bind without the matching password
 hash, an HTTPS listener without both TLS files, `connect_timeout_ms < 1000`,
-`max_connections == 0`, and the relay rules below.
+`max_connections == 0`, the relay rules below, and the pool and binding rules
+below.
 
 ## Entities today
 
@@ -67,9 +68,9 @@ hash, an HTTPS listener without both TLS files, `connect_timeout_ms < 1000`,
 | `password` | string | empty | Basic password; requires a username |
 | `timeout_ms` | integer | `10000` | Connect plus handshake budget, minimum 1000 |
 
-## Planned entities (M3-M7)
+## Pool entities (M3)
 
-The arrays come from `docs/PLAN.md` section 4.3; they live in the same TOML file, so the schema will grow or bump.
+The arrays come from `docs/PLAN.md` section 4.3; they live in the same TOML file under schema 1.
 
 ### `[[endpoints]]`
 
@@ -110,7 +111,7 @@ The arrays come from `docs/PLAN.md` section 4.3; they live in the same TOML file
 - A pool references endpoints via `members[].endpoint`; a binding references pools via ordered `pool_ids`.
 - Deleting an endpoint is refused while a pool member or a binding uses it;
   deleting a pool is refused while a binding uses it (PLAN 6.9.1, 6.9.2).
-- No database engine enforces this; the core layer must (Planned, M3). Bindings have no id in the sample; `client` identifies them.
+- No database engine enforces this; the core layer does at load time (`Config::validate`). Bindings have no id in the sample; `client` identifies them.
 
 ## Secrets
 
@@ -119,6 +120,8 @@ The arrays come from `docs/PLAN.md` section 4.3; they live in the same TOML file
 - `init` prints the generated passwords once; only hashes are saved.
 - The relay `Debug` implementation redacts token and password, and relay URL
   errors never echo the URL because its userinfo may hold a password.
+- Endpoint auth uses the same manual redacting `Debug`: token and password
+  print `<redacted>`, and logs name only the endpoint id or host.
 - Planned: endpoint auth secrets are write-only in the API, exposed only as
   `hasToken` / `hasPass` (PLAN 4.3), and config export excludes secrets unless
   explicitly included (PLAN 6.10.3).
@@ -127,19 +130,19 @@ The arrays come from `docs/PLAN.md` section 4.3; they live in the same TOML file
 
 | State | Notes |
 | --- | --- |
-| Endpoint health (`unknown`, `healthy`, `dead`), latency | PLAN 10; monitor is M3 |
+| Endpoint health (`unknown`, `healthy`, `dead`), latency | PLAN 10; the monitor runs in `crates/proxy/src/health.rs` |
 | Traffic counters per endpoint, pool and target | Reset on restart (PLAN 2.1, 6.1.3) |
 | Active connections: client, target, pool, endpoint, bytes, duration | PLAN 6.10.1 |
 | Sticky and session assignments | Window default 30 minutes (PLAN 2.2) |
 | Connection semaphore permits | `max_connections` in `crates/proxy/src/server.rs` |
 | Shutdown watch channel | Signals CONNECT tasks to stop |
-| Strategy cursors and selection state | Planned with M3 |
+| Strategy cursors and selection state | In memory since M3 (`crates/core/src/strategy.rs`) |
 
 Persisted versus memory-only:
 
 | Data | Persisted |
 | --- | --- |
-| Listeners, credentials hashes, relay settings, planned endpoints, pools, bindings | Yes, TOML |
+| Listeners, credentials hashes, relay settings, endpoints, pools, bindings | Yes, TOML |
 | Health status, traffic counters, active connections, sticky assignments | No |
 | Optional daily traffic totals | Planned, opt-in (PLAN 6.1.5, open decision 13.2) |
 | Logs | No; streamed, download planned (PLAN 6.10.2) |
@@ -171,9 +174,9 @@ erDiagram
     CONFIG ||--|| WEB : contains
     CONFIG ||--|| PROXY : contains
     CONFIG ||--|| RELAY : contains
-    CONFIG ||--o{ ENDPOINT : "planned: [[endpoints]]"
-    CONFIG ||--o{ POOL : "planned: [[pools]]"
-    CONFIG ||--o{ BINDING : "planned: [[bindings]]"
+    CONFIG ||--o{ ENDPOINT : "[[endpoints]]"
+    CONFIG ||--o{ POOL : "[[pools]]"
+    CONFIG ||--o{ BINDING : "[[bindings]]"
     POOL ||--o{ POOL_MEMBER : has
     POOL_MEMBER }o--|| ENDPOINT : "endpoint id"
     BINDING }o--o{ POOL : "pool_ids, ordered"

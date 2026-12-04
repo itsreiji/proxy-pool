@@ -143,8 +143,10 @@ fn authorize(cfg: &ProxyConfig, req: &Request<Incoming>) -> Result<(), Response<
         .and_then(|value| value.to_str().ok())
         .and_then(parse_basic_auth)
         .is_some_and(|credentials| {
-            constant_time_eq(credentials.user.as_bytes(), cfg.username.as_bytes())
-                && matches!(verify_password(hash, &credentials.password), Ok(true))
+            // Both checks always run so timing does not reveal which part failed.
+            let user_ok = constant_time_eq(credentials.user.as_bytes(), cfg.username.as_bytes());
+            let pass_ok = matches!(verify_password(hash, &credentials.password), Ok(true));
+            user_ok & pass_ok
         });
     if authorized {
         return Ok(());

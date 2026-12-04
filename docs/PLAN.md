@@ -108,16 +108,38 @@ proxy-pool/
     transport/              # RelayTransport trait, WsTunnel, FetchRelay, worker protocol
     proxy/                  # HTTP/HTTPS/SOCKS5 listeners, auth, connection limits
     worker/                 # Cloudflare/Vercel deploy APIs + Worker templates
-    server/                 # axum API: JWT auth, pools, traffic, logs, static UI
-    ui/                     # web UI assets, embedded with rust-embed
+    server/                 # axum + dioxus-fullstack: server functions, JWT, pools, traffic, logs
+    ui/                     # Dioxus web app (RSX), rendered to the DOM via WASM
     cli/                    # binary: run/check/deploy/pool/status/import
   docs/
 ```
 
 Dependencies (candidates): `tokio`, `hyper` + `hyper-util`, `tokio-tungstenite`,
-`rustls` + `tokio-rustls`, `axum`, `jsonwebtoken` (or `josekit`), `argon2`,
+`rustls` + `tokio-rustls`, `axum`, `dioxus` + `dioxus-fullstack` +
+`dioxus-router`, `jsonwebtoken` (or `josekit`), `argon2`,
 `serde` + `toml`, `clap`, `tracing` + `tracing-subscriber`, `dashmap` /
-`arc-swap`, `rust-embed`, `subtle`, `rand`, `uuid`.
+`arc-swap`, `subtle`, `rand`, `uuid`.
+
+### 4.3 UI stack: Dioxus web (decided)
+
+The web UI is a Dioxus app (`dioxus`, web/fullstack target) served by the same
+axum server through `dioxus-fullstack`. The UI is written in Rust (RSX), so
+request/response types for pools, endpoints, traffic and deploy forms live
+once in `core` and are shared by the server and the UI; there is no separate
+JS contract. The UI is a WASM bundle rendered to the DOM in the browser.
+
+- `ui/` holds the Dioxus app and routes: login, proxy pools, endpoint detail,
+  listeners & credentials, bindings, settings.
+- `server/` mounts the Dioxus fullstack router on axum and exposes the API as
+  server functions plus the plain HTTP endpoints the CLI uses.
+- Styling is HTML/CSS in Dioxus; keep the visual language of magpie's pools
+  page (tables, cards, dialogs).
+- Build uses the Dioxus CLI (`dx serve` for development, `dx build --release`
+  for production). `cargo` alone builds the server; `dx` builds the UI
+  bundle. `cli/` embeds the built bundle so the shipped binary is one file.
+- Dioxus Desktop is not used for the Linux UI (web UI requested); the same
+  components could later power a desktop build (WebKitGTK on Linux) without a
+  rewrite.
 
 ### 4.2 Data model (core)
 
@@ -255,8 +277,8 @@ From `internal/gui/assets/pools.js`, `internal/gui/proxy_pools.go` and
 
 ## 7. Web UI (Linux)
 
-- Server: `axum` on `127.0.0.1:8787` by default; static assets embedded.
-- Auth: login form -> Argon2id check -> JWT (HS256) in an `HttpOnly`, `SameSite=Strict` cookie; logout; rate limit on failures.
+- Server: `axum` on `127.0.0.1:8787` by default, serving the Dioxus web bundle (WASM + JS glue + CSS) embedded in the binary.
+- Auth: login form (Dioxus route) -> Argon2id check -> JWT (HS256) in an `HttpOnly`, `SameSite=Strict` cookie; logout; rate limit on failures.
 - Pages:
   1. Login.
   2. Proxy pools (default): traffic card + registry table (section 6).
@@ -264,8 +286,8 @@ From `internal/gui/assets/pools.js`, `internal/gui/proxy_pools.go` and
   4. Listeners & credentials: proxy bind, HTTP/HTTPS/SOCKS5 toggles, proxy user/pass, web user/pass, TLS cert/key paths.
   5. Bindings: client/listener -> ordered pools, legacy fallback toggle.
   6. Settings: theme, log level, export/import, about/version.
-- English strings first, kept in one file so translation can follow.
-- No `<select>` styling dependency; the UI is our own (plain HTML/CSS/JS or a small framework; decided at implementation, default: plain, same visual language as magpie's pools page).
+- UI framework: Dioxus (web), routes with `dioxus-router`; see 4.3.
+- English strings first, kept in one place in the `ui` crate so translation can follow.
 
 ## 8. CLI
 
@@ -305,7 +327,7 @@ Flags: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
 - Unit: config parsing/migrations, strategy selection, sticky windows, auth (hash, Basic, RFC 1929), redaction, handshake framing.
 - Integration: local fake Worker (WebSocket echo + connect to a local target), proxy CONNECT through it, SOCKS5, fetch relay with `httptest`-style server.
 - Fuzz: WS frame decoder and handshake parser.
-- UI: API tests via `tower::ServiceExt`, plus a browser smoke test.
+- UI: API tests via `tower::ServiceExt`, `dx build` in CI, plus a browser smoke test of the Dioxus bundle.
 - CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, `cargo audit` (optional).
 - `gofmt`-like baseline: `cargo fmt`.
 
@@ -315,7 +337,7 @@ Flags: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
 2. **M2 - Cloudflare tunnel**: Worker WS template, `connect()`, handshake, WsTunnel transport, end-to-end CONNECT through one Worker.
 3. **M3 - Pool core**: endpoints, pools, bindings, strategies, health monitor, failover, concurrency, timeouts.
 4. **M4 - Fetch relay + Vercel**: fetch protocol, Vercel deploy, capability gating.
-5. **M5 - Web UI**: login/JWT, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages.
+5. **M5 - Web UI (Dioxus)**: `dx` setup, login/JWT route, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages, embedded bundle in the binary.
 6. **M6 - SOCKS5 + HTTPS listener + traffic/log detail**.
 7. **M7 - Packaging**: static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd.
 
@@ -323,8 +345,10 @@ Flags: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
 
 1. Strategy count: keep all 7 magpie strategies, or start with round-robin/sticky/least-used?
 2. Persist traffic totals across restarts (opt-in) or memory-only like magpie?
-3. UI stack: plain HTML/CSS/JS vs a small framework (e.g. Svelte or vanilla).
-4. Worker script language: plain JS vs TypeScript with a build step.
-5. Single binary with embedded UI (default) vs an optional external asset directory.
-6. Tunnel framing: JSON handshake vs fully binary (default: binary after a small JSON handshake).
-7. Does the HTTPS listener ship in M1 or M6 (default M6)?
+3. Worker script language: plain JS vs TypeScript with a build step.
+4. Single binary with embedded UI (default) vs an optional external asset directory.
+5. Tunnel framing: JSON handshake vs fully binary (default: binary after a small JSON handshake).
+6. Does the HTTPS listener ship in M1 or M6 (default M6)?
+7. Dioxus rendering mode: client-side rendering (WASM only) vs fullstack SSR + hydration (default: client-side rendering, with the axum server functions for data).
+
+Decided: UI stack is Dioxus web (section 4.3).

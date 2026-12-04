@@ -125,6 +125,18 @@ impl RelayConfig {
         if url.host_str().is_none_or(str::is_empty) {
             return Err(Error::Invalid("relay url has no host".into()));
         }
+        // Same rule as the transport's tunnel_url; the url is never echoed
+        // because its userinfo may hold a password.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Error::Invalid(
+                "relay url must not embed credentials; use token or username/password".into(),
+            ));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(Error::Invalid(
+                "relay url must not have a query or fragment".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -409,6 +421,32 @@ mod tests {
         ] {
             cfg.relay.url = url.into();
             assert!(cfg.validate().is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn relay_url_with_credentials_is_rejected_without_echoing_them() {
+        let mut cfg = Config::default();
+        cfg.relay.enabled = true;
+        cfg.relay.url = "https://relay-user:not-a-secret@relay.example".into();
+        let embedded = url::Url::parse(&cfg.relay.url)
+            .expect("test url parses")
+            .password()
+            .expect("test url carries a password")
+            .to_string();
+        let err = cfg
+            .validate()
+            .expect_err("a credential-bearing url must be rejected");
+        assert!(matches!(err, Error::Invalid(_)));
+        let message = err.to_string();
+        assert!(
+            !message.contains(&embedded),
+            "the embedded password must not be printed"
+        );
+
+        for url in ["https://relay.example?q=1", "https://relay.example#frag"] {
+            cfg.relay.url = url.into();
+            assert!(matches!(cfg.validate(), Err(Error::Invalid(_))), "{url}");
         }
     }
 

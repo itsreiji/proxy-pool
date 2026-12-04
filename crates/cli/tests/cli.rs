@@ -114,6 +114,37 @@ fn check_accepts_generated_config() {
 }
 
 #[test]
+fn check_prints_only_the_relay_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "schema = 1\n\n[relay]\nenabled = true\nurl = \"https://relay.example\"\ntoken = \"test-token\"\n",
+    )
+    .unwrap();
+
+    let output = proxy_pool()
+        .args(["check", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("relay: relay.example:443 (tunnel)"),
+        "the relay host and port should be printed: {stdout}"
+    );
+    assert!(
+        !stdout.contains("test-token"),
+        "the relay token must never be printed"
+    );
+}
+
+#[test]
 fn check_rejects_broken_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

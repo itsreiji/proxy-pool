@@ -30,7 +30,18 @@ pub fn run(args: Args) -> Result<(), Error> {
     println!("proxy bind: {}", config.proxy.bind);
     println!("web bind: {}", config.web.bind);
     if config.relay.enabled {
-        println!("relay: {} (tunnel)", config.relay.url);
+        // Only the endpoint host: the url may carry userinfo or a token-like
+        // path, and this output is meant to be pasted into a bug report.
+        match url::Url::parse(&config.relay.url) {
+            Ok(url) => {
+                let host = url.host().map(|host| host.to_string()).unwrap_or_default();
+                match url.port_or_known_default() {
+                    Some(port) => println!("relay: {host}:{port} (tunnel)"),
+                    None => println!("relay: {host} (tunnel)"),
+                }
+            }
+            Err(_) => println!("relay: invalid url (tunnel)"),
+        }
     } else {
         println!("relay: disabled");
     }

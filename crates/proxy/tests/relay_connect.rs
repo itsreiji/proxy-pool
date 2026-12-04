@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -46,11 +47,12 @@ fn relay_config(worker: SocketAddr) -> RelayConfig {
     }
 }
 
-async fn start_worker(behavior: Behavior) -> SocketAddr {
+async fn start_worker(behavior: Behavior) -> (SocketAddr, oneshot::Receiver<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("worker binds");
     let addr = listener.local_addr().expect("worker address");
+    let (opened_tx, opened_rx) = oneshot::channel();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("worker accepts");
         let check_auth =
@@ -87,10 +89,16 @@ async fn start_worker(behavior: Behavior) -> SocketAddr {
 
         match behavior {
             Behavior::Bridge => {
+                // Like the real Worker: open the target before accepting, then
+                // report it so the test cannot pass without the relay path.
+                let Ok(tcp) = TcpStream::connect((host.as_str(), port)).await else {
+                    return;
+                };
+                let _ = opened_tx.send(());
                 if ws.send(Message::text(r#"{"ok":true}"#)).await.is_err() {
                     return;
                 }
-                bridge(ws, host, port).await;
+                bridge(ws, tcp).await;
             }
             Behavior::RejectTarget => {
                 let _ = ws
@@ -100,17 +108,14 @@ async fn start_worker(behavior: Behavior) -> SocketAddr {
             }
         }
     });
-    addr
+    (addr, opened_rx)
 }
 
 async fn drain(mut ws: WsStream) {
     while ws.next().await.is_some() {}
 }
 
-async fn bridge(ws: WsStream, host: String, port: u16) {
-    let Ok(tcp) = TcpStream::connect((host.as_str(), port)).await else {
-        return;
-    };
+async fn bridge(ws: WsStream, tcp: TcpStream) {
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
     let mut buf = [0u8; 16 * 1024];
@@ -233,18 +238,22 @@ async fn exchange_ping(tunnel: &mut TcpStream) {
 #[tokio::test]
 async fn connect_through_relay_echoes() {
     let echo = start_echo().await;
-    let worker = start_worker(Behavior::Bridge).await;
+    let (worker, opened) = start_worker(Behavior::Bridge).await;
     let proxy = start_proxy(relay_config(worker)).await;
 
     let (mut tunnel, status) = connect(proxy, echo).await;
     assert_eq!(status, 200, "CONNECT should be accepted");
+    timeout(WAIT, opened)
+        .await
+        .expect("worker opened the target")
+        .expect("opened signal");
     exchange_ping(&mut tunnel).await;
 }
 
 #[tokio::test]
 async fn relay_refusal_is_502() {
     let echo = start_echo().await;
-    let worker = start_worker(Behavior::RejectTarget).await;
+    let (worker, _opened) = start_worker(Behavior::RejectTarget).await;
     let proxy = start_proxy(relay_config(worker)).await;
 
     let (_tunnel, status) = connect(proxy, echo).await;

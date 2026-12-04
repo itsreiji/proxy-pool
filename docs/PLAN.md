@@ -72,8 +72,9 @@ MITM), so the relay must carry raw bytes.
   `connect()` from `cloudflare:sockets`. This is the only vendor that can serve
   CONNECT in scope. It also serves the fetch relay.
 - **Vercel**: serverless functions have no WebSocket upgrade or raw TCP
-  sockets. It can only serve fetch relay, i.e. plain HTTP targets or the
-  relay-header protocol. Every HTTPS CONNECT must skip it.
+  sockets. In the planned M4 contract it serves only explicit HTTPS fetch
+  requests using the relay-header protocol, not plain HTTP targets. Every
+  HTTPS CONNECT must skip it.
 
 UI consequences:
 
@@ -217,11 +218,24 @@ write-only in the API (`hasToken`, `hasPass`), config writes are atomic
 
 ### 5.2 Fetch relay (Cloudflare and Vercel)
 
-Same contract as magpie's relay: `x-relay-target` (canonical HTTPS origin),
-`x-relay-path` (relative escaped path + query), authenticated `HEAD` health
-(204), no redirect following, hop-by-hop and relay headers stripped, private
-hosts refused. Used for plain-HTTP proxy requests and for clients that speak
-the relay protocol.
+**Approved decision (2026-12-04), planned M4:** All upstream targets are HTTPS
+for the LLM gateway path: client/gateway -> proxy pool -> relay provider ->
+HTTPS LLM endpoint (for example, OpenRouter). Fetch accepts explicit HTTPS
+absolute-form requests for operator-approved origins. The wire contract uses
+`x-relay-target` (canonical HTTPS origin), `x-relay-path` (relative escaped
+path + query), authenticated `HEAD` health (204), no redirect following,
+hop-by-hop and relay headers stripped, and private hosts refused. Provider
+enablement requires evidence of connection-time destination enforcement;
+mock connector success does not prove provider safety.
+
+Conventional HTTPS through an HTTP proxy uses CONNECT and the existing
+Cloudflare tunnel. This differs from an explicit HTTPS fetch request;
+fetch-only providers cannot transparently carry CONNECT. Bound HTTP targets
+remain rejected with 502 and zero egress, without silent HTTP-to-HTTPS rewrite
+or direct fallback. This decision does not change implemented legacy direct
+HTTP forwarding or add TLS support to that legacy forwarder. At the M3
+baseline, bound and unbound absolute-form requests still return 502; M4 fetch
+support remains planned until implementation and acceptance checks pass.
 
 ## 6. Magpie parity checklist (UI/UX)
 

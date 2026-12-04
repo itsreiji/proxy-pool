@@ -31,7 +31,7 @@ This document states functional requirements (FR-xxx) and non-functional require
 | FR-008 | Cap concurrent connections per listener with `max_connections` (default 512). | must | implemented | inspection |
 | FR-009 | On shutdown, stop accepting, drain for up to 5 seconds, then abort remaining connections. | should | implemented | inspection |
 | FR-010 | Strip hop-by-hop, proxy, and connection headers from forwarded absolute-form requests. | must | implemented | inspection |
-| FR-011 | Route plain HTTP requests through a fetch-capable relay when the selected pool provides one. | should | planned M4 | test |
+| FR-011 | Approved 2026-12-04: all upstream targets for the LLM gateway relay path are HTTPS. Route explicit HTTPS absolute-form requests through an eligible fetch-capable relay only for operator-approved origins. Reject bound HTTP targets with 502 and zero egress, without silent HTTP-to-HTTPS rewrite or direct fallback for rejected bound requests. Conventional HTTPS through an HTTP proxy remains CONNECT over the existing Cloudflare tunnel; fetch-only providers cannot transparently carry CONNECT. Preserve implemented legacy HTTP forwarding. M3 bound/unbound absolute-form rejection remains the baseline until M4 implementation passes acceptance. | should | planned M4 | test |
 | FR-012 | Return 400 for requests that are neither CONNECT nor absolute-form. | must | implemented | inspection |
 | FR-013 | When a CONNECT's selected pool has no tunnel-capable endpoint, fail with an explicit error instead of hanging. | must | implemented | test (`vercel_only_pool_is_rejected`) |
 

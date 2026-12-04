@@ -13,6 +13,15 @@ use tokio::process::Command;
 const PASSWORD: &str = "secret";
 
 async fn curl(proxy: SocketAddr, upstream: SocketAddr, force_connect: bool) -> Output {
+    curl_with_password(proxy, upstream, force_connect, PASSWORD).await
+}
+
+async fn curl_with_password(
+    proxy: SocketAddr,
+    upstream: SocketAddr,
+    force_connect: bool,
+    password: &str,
+) -> Output {
     let mut command = Command::new("curl");
     command
         // curl bypasses the proxy for localhost unless the no-proxy list is
@@ -21,7 +30,7 @@ async fn curl(proxy: SocketAddr, upstream: SocketAddr, force_connect: bool) -> O
         .args(["--silent", "--show-error"])
         .args(["--max-time", "15"])
         .arg("--proxy")
-        .arg(format!("http://user:{PASSWORD}@{proxy}"));
+        .arg(format!("http://user:{password}@{proxy}"));
     if force_connect {
         command.arg("-p");
     }
@@ -68,4 +77,20 @@ async fn curl_absolute_form_and_connect() {
 
     assert_hello(curl(proxy, upstream, false).await);
     assert_hello(curl(proxy, upstream, true).await);
+
+    // A wrong password must fail: if curl bypassed the proxy it would succeed.
+    // CONNECT is checked because curl may retry a non-CONNECT request without
+    // proxy credentials when the proxy answers 407.
+    let output = curl_with_password(proxy, upstream, true, "wrong-password").await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "curl succeeded through the proxy with a wrong password (status: {}, stderr: {stderr})",
+        output.status
+    );
+    assert_ne!(
+        String::from_utf8_lossy(&output.stdout),
+        "hello",
+        "upstream body leaked with a wrong password"
+    );
 }

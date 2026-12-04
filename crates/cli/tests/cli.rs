@@ -48,6 +48,43 @@ fn init_writes_0600_config_and_refuses_overwrite() {
 }
 
 #[test]
+fn init_prints_credential_lines_by_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let output = proxy_pool()
+        .args(["init", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "init should print exactly four lines");
+    assert_eq!(lines[0], format!("config written to {}", path.display()));
+    assert_credential_line(lines[1], "web login:  admin / ");
+    assert_credential_line(lines[2], "proxy auth: proxy / ");
+    assert_eq!(lines[3], "store these now: only hashes are saved.");
+}
+
+/// Checks `line` is `prefix` followed by 16 alphanumerics without ever
+/// including the credential itself in a failure message.
+fn assert_credential_line(line: &str, prefix: &str) {
+    let Some(secret) = line.strip_prefix(prefix) else {
+        panic!("line does not start with {prefix:?}");
+    };
+    assert!(
+        secret.len() == 16 && secret.chars().all(|c| c.is_ascii_alphanumeric()),
+        "credential after {prefix:?} is not 16 alphanumerics"
+    );
+}
+
+#[test]
 fn check_accepts_generated_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

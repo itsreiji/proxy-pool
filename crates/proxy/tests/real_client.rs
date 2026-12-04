@@ -13,7 +13,7 @@ use tokio::process::Command;
 const PASSWORD: &str = "secret";
 
 async fn curl(proxy: SocketAddr, upstream: SocketAddr, force_connect: bool) -> Output {
-    curl_with_password(proxy, upstream, force_connect, PASSWORD).await
+    curl_with(proxy, upstream, force_connect, PASSWORD, false).await
 }
 
 async fn curl_with_password(
@@ -21,6 +21,16 @@ async fn curl_with_password(
     upstream: SocketAddr,
     force_connect: bool,
     password: &str,
+) -> Output {
+    curl_with(proxy, upstream, force_connect, password, false).await
+}
+
+async fn curl_with(
+    proxy: SocketAddr,
+    upstream: SocketAddr,
+    force_connect: bool,
+    password: &str,
+    fail: bool,
 ) -> Output {
     let mut command = Command::new("curl");
     command
@@ -33,6 +43,9 @@ async fn curl_with_password(
         .arg(format!("http://user:{password}@{proxy}"));
     if force_connect {
         command.arg("-p");
+    }
+    if fail {
+        command.arg("--fail");
     }
     command
         .arg(format!("http://{upstream}/hello"))
@@ -78,18 +91,31 @@ async fn curl_absolute_form_and_connect() {
     assert_hello(curl(proxy, upstream, false).await);
     assert_hello(curl(proxy, upstream, true).await);
 
-    // A wrong password must fail: if curl bypassed the proxy it would succeed.
-    // CONNECT is checked because curl may retry a non-CONNECT request without
-    // proxy credentials when the proxy answers 407.
-    let output = curl_with_password(proxy, upstream, true, "wrong-password").await;
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // curl treats the proxy's 407 as a final response: without --fail it
+    // exits 0 with an empty body - it neither bypasses nor retries around the
+    // proxy. --fail turns that rejection into a non-zero exit.
+    let absolute = curl_with(proxy, upstream, false, "wrong-password", true).await;
+    let stderr = String::from_utf8_lossy(&absolute.stderr);
     assert!(
-        !output.status.success(),
+        !absolute.status.success(),
+        "curl accepted a 407 as success (status: {}, stderr: {stderr})",
+        absolute.status
+    );
+    assert!(
+        absolute.stdout.is_empty(),
+        "upstream body leaked with a wrong password (stderr: {stderr})"
+    );
+
+    // CONNECT is rejected before the tunnel exists, so curl already fails.
+    let connect = curl_with_password(proxy, upstream, true, "wrong-password").await;
+    let stderr = String::from_utf8_lossy(&connect.stderr);
+    assert!(
+        !connect.status.success(),
         "curl succeeded through the proxy with a wrong password (status: {}, stderr: {stderr})",
-        output.status
+        connect.status
     );
     assert_ne!(
-        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&connect.stdout),
         "hello",
         "upstream body leaked with a wrong password"
     );

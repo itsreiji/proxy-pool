@@ -115,11 +115,7 @@ impl ProxyServer {
 
 async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
     if req.method() == Method::CONNECT {
-        // TODO(Task 6): replace with connect::handle_connect.
-        return text_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "CONNECT is not implemented yet\n",
-        );
+        return crate::connect::handle_connect(req, state).await;
     }
     if req.uri().scheme().is_some() {
         return http_forward::handle(req, &state).await;

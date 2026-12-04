@@ -25,6 +25,9 @@ pub async fn start_proxy(mut cfg: ProxyConfig) -> (SocketAddr, JoinHandle<()>) {
     (addr, handle)
 }
 
+/// Starts an HTTP upstream. Only some integration test binaries use it, so the
+/// dead-code lint is silenced for binaries that do not.
+#[allow(dead_code)]
 pub async fn start_upstream() -> (SocketAddr, JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -45,6 +48,7 @@ pub async fn start_upstream() -> (SocketAddr, JoinHandle<()>) {
     (addr, handle)
 }
 
+#[allow(dead_code)]
 async fn upstream(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let response = match (req.method(), req.uri().path()) {
         (&Method::GET, "/hello") => Response::new(Full::new(Bytes::from_static(b"hello"))),

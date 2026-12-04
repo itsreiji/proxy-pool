@@ -10,7 +10,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use proxy_pool_core::config::ProxyConfig;
 use proxy_pool_proxy::server::ProxyServer;
-use tokio::task::JoinHandle;
+use tokio::{sync::oneshot, task::JoinHandle};
 
 pub async fn start_proxy(mut cfg: ProxyConfig) -> (SocketAddr, JoinHandle<()>) {
     cfg.bind = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -23,6 +23,26 @@ pub async fn start_proxy(mut cfg: ProxyConfig) -> (SocketAddr, JoinHandle<()>) {
             .expect("proxy should serve until the test ends");
     });
     (addr, handle)
+}
+
+/// Like `start_proxy`, but the returned sender triggers a graceful shutdown.
+#[allow(dead_code)]
+pub async fn start_proxy_with_shutdown(
+    mut cfg: ProxyConfig,
+) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+    cfg.bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    let server = ProxyServer::bind(cfg).expect("proxy should bind an ephemeral port");
+    let addr = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        server
+            .serve(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .expect("proxy should shut down cleanly");
+    });
+    (addr, shutdown_tx, handle)
 }
 
 /// Starts an HTTP upstream. Only some integration test binaries use it, so the

@@ -168,3 +168,90 @@ async fn keep_alive_reuses_one_connection() {
         assert_eq!(response.body.as_slice(), b"hello");
     }
 }
+
+#[tokio::test]
+async fn silent_upstream_is_504_after_connect_timeout() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("silent upstream binds");
+    let upstream = listener.local_addr().expect("silent upstream address");
+    let _silent = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("silent upstream accepts");
+        // Hold the socket without ever writing a response.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        drop(stream);
+    });
+
+    let cfg = ProxyConfig {
+        connect_timeout_ms: 1000,
+        ..ProxyConfig::default()
+    };
+    let (proxy, _proxy_task) = start_proxy(cfg).await;
+    let mut client = RawClient::connect(proxy).await;
+
+    let started = std::time::Instant::now();
+    let response = client
+        .request(&format!(
+            "GET http://{upstream}/ HTTP/1.1\r\nHost: {upstream}\r\n\r\n"
+        ))
+        .await;
+
+    assert_eq!(response.status, 504);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "504 should arrive shortly after the 1s connect timeout, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn hop_by_hop_headers_are_stripped() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("header-echo upstream binds");
+    let upstream = listener.local_addr().expect("header-echo upstream address");
+    let _echo = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("header-echo accepts");
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.expect("read request head");
+            assert!(n > 0, "client closed before the request head was complete");
+            head.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8(head).expect("ascii request head");
+        let names: Vec<String> = head
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| name.trim().to_ascii_lowercase())
+            .collect();
+        let body = names.join("\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write header-echo response");
+    });
+
+    let (proxy, _proxy_task) = start_proxy(ProxyConfig::default()).await;
+    let mut client = RawClient::connect(proxy).await;
+
+    let response = client
+        .request(&format!(
+            "GET http://{upstream}/ HTTP/1.1\r\nHost: {upstream}\r\n\
+             Connection: X-Foo\r\nX-Foo: bar\r\nKeep-Alive: timeout=5\r\n\
+             Proxy-Connection: keep-alive\r\nProxy-Authorization: Basic dTpw\r\n\
+             TE: trailers\r\nTrailer: X-Trailer\r\nUpgrade: websocket\r\nX-Kept: yes\r\n\r\n"
+        ))
+        .await;
+
+    assert_eq!(response.status, 200);
+    let body = String::from_utf8(response.body).expect("ascii header names");
+    let mut names: Vec<&str> = body.lines().collect();
+    names.sort_unstable();
+    assert_eq!(names, ["host", "x-kept"]);
+}

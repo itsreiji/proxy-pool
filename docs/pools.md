@@ -4,14 +4,15 @@ A pool turns the single relay into a set of Workers: a `CONNECT` is routed by
 binding to a pool, the pool picks one healthy tunnel-capable endpoint, and the
 tunnel to the target is opened through it. The legacy `[relay]` path stays in
 place when no pools are configured. The Rust side is `proxy-pool-core`
-(`Registry`, `Strategy`, `HealthState`) and `proxy-pool` (`PoolRuntime`).
+(`Registry`, `Strategy`, `HealthState`) and `proxy-pool-proxy`
+(`PoolRuntime`, in `crates/proxy`).
 
 ## Model
 
 | Term | Meaning |
 | --- | --- |
-| Endpoint | One Worker deployment: an `https` root URL, credentials, capabilities and limits. Identified by `ep_` plus 16 hex chars. |
-| Pool | An ordered set of endpoint members selected by one strategy. Identified by `pool_` plus 16 hex chars. |
+| Endpoint | One Worker deployment: an `https` root URL, credentials, capabilities and limits. Identified by an `ep_` id; generated ids use 16 lowercase hex chars after the prefix. |
+| Pool | An ordered set of endpoint members selected by one strategy. Identified by a `pool_` id; generated ids use 16 lowercase hex chars after the prefix. |
 | Member | A reference from a pool to an endpoint, with `enabled` and `weight`. An endpoint may belong to several pools. |
 | Binding | Maps a client to an ordered list of pools. `client = "*"` is the default; an exact client (a listener id such as `http`) overrides it. |
 
@@ -76,12 +77,12 @@ Endpoint fields (`EndpointConfig`):
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `id` | required | `ep_` plus 16 lowercase hex chars, unique |
+| `id` | required | Unique; the `ep_` prefix is required, generated ids use 16 lowercase hex chars after it |
 | `name` | required | Human name, unique case-insensitively |
 | `kind` | `cloudflare` | `cloudflare` or `vercel`; a Vercel endpoint is fetch-only |
 | `endpoint` | required | Worker root URL: `https`, a host, no credentials, query or fragment |
 | `capabilities` | required | Non-empty, no duplicates: `tunnel`, `fetch` |
-| `auth` | empty token | `{ type = "token", token = ... }` or `{ type = "basic", user = ..., pass = ... }` |
+| `auth` | required | `{ type = "token", token = ... }` or `{ type = "basic", user = ..., pass = ... }`; the struct default is an empty token, which validation rejects |
 | `allowed_origins` | `[]` | Accepted and stored; not used by the tunnel path |
 | `enabled` | `true` | Whether the pool may select it |
 | `timeout_ms` | `20000` | Per-attempt cap; at least 1000 |
@@ -168,8 +169,10 @@ using the endpoint's own auth and `timeout_ms`.
 
 ## M3 limitation
 
-Only `CONNECT` (tunnel) traffic is routed through pools. An absolute-form
-request while pools are configured (bound or unbound) answers
-`502 fetch relay is not available` and never falls back to a direct
-connection; fetch routing and the Vercel deployment arrive in M4. A Vercel
-endpoint is fetch-only, so it is never a `CONNECT` candidate.
+Only `CONNECT` (tunnel) traffic is routed through pools. Absolute-form
+requests depend on the resolution: `Bound` and `Unbound` answer
+`502 fetch relay is not available`, while `Legacy` (no pools configured, or
+`allow_legacy_fallback = true` with no usable pool) goes to the direct
+`http_forward` path. Fetch routing through endpoints and the Vercel
+deployment arrive in M4. A Vercel endpoint is fetch-only, so it is never a
+`CONNECT` candidate.

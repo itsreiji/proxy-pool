@@ -161,13 +161,28 @@ endpoint = "https://relay.example"
 capabilities = ["tunnel"]
 auth = {{ type = "token", token = "{token}" }}
 
+[[endpoints]]
+id = "ep_fedcba9876543210"
+name = "secondary"
+endpoint = "https://relay2.example"
+capabilities = ["tunnel"]
+auth = {{ type = "token", token = "{token}" }}
+
 [[pools]]
 id = "pool_0123456789abcdef"
 name = "default"
-members = [{{ endpoint = "ep_0123456789abcdef" }}]
+members = [{{ endpoint = "ep_0123456789abcdef" }}, {{ endpoint = "ep_fedcba9876543210" }}]
 
 [[bindings]]
 client = "*"
+pool_ids = ["pool_0123456789abcdef"]
+
+[[bindings]]
+client = "http"
+pool_ids = ["pool_0123456789abcdef"]
+
+[[bindings]]
+client = "socks5"
 pool_ids = ["pool_0123456789abcdef"]
 "#
         ),
@@ -185,7 +200,7 @@ pool_ids = ["pool_0123456789abcdef"]
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for expected in ["pool endpoints: 1", "pools: 1", "bindings: 1"] {
+    for expected in ["pool endpoints: 2", "pools: 1", "bindings: 3"] {
         assert!(
             stdout.lines().any(|line| line == expected),
             "missing {expected:?} in: {stdout}"

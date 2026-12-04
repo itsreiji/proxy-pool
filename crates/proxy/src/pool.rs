@@ -1,7 +1,11 @@
 //! The runtime side of pools: registry, health, selection state and the
 //! per-endpoint concurrency permits and statistics.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use proxy_pool_core::{
     config::{Capability, Config, EndpointConfig, PoolConfig, PoolMember},
@@ -11,7 +15,15 @@ use proxy_pool_core::{
     stats::EndpointStats,
     strategy::{Candidate, SelectionKey, SelectionState},
 };
+use proxy_pool_transport::{Error as TransportError, fetch::FetchClient};
 use tokio::sync::Semaphore;
+
+/// Builds the fetch client for one endpoint attempt.
+///
+/// Production uses the default webpki roots. Tests inject a trust root for the
+/// in-process relay fixture; the proxy never exposes this through the CLI.
+pub type FetchClientFactory =
+    dyn Fn(&EndpointConfig, Duration) -> Result<FetchClient, TransportError> + Send + Sync;
 
 /// What a request asks a pool endpoint to carry.
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +45,7 @@ pub struct PoolRuntime {
     pub selection: SelectionState,
     stats: HashMap<String, Arc<EndpointStats>>,
     permits: HashMap<String, Arc<Semaphore>>,
+    fetch_client: Option<Arc<FetchClientFactory>>,
 }
 
 impl PoolRuntime {
@@ -65,7 +78,29 @@ impl PoolRuntime {
             selection: SelectionState::new(),
             stats,
             permits,
+            fetch_client: None,
         }))
+    }
+
+    /// Overrides how fetch clients are built.
+    ///
+    /// This exists for tests that trust a local relay certificate; the
+    /// production path leaves it unset and uses the system webpki roots.
+    #[doc(hidden)]
+    pub fn set_fetch_client_factory(&mut self, factory: Arc<FetchClientFactory>) {
+        self.fetch_client = Some(factory);
+    }
+
+    /// The fetch client for one endpoint attempt, or a typed setup failure.
+    pub(crate) fn fetch_client(
+        &self,
+        endpoint: &EndpointConfig,
+        timeout: Duration,
+    ) -> Result<FetchClient, TransportError> {
+        match &self.fetch_client {
+            Some(factory) => factory(endpoint, timeout),
+            None => FetchClient::new(endpoint, timeout),
+        }
     }
 
     /// The live counters for `endpoint_id`, if it is configured.

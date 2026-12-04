@@ -28,8 +28,9 @@ use crate::{
     server::{ProxyBody, ProxyState, text_response},
 };
 
-/// At most this many endpoint attempts per CONNECT, across all endpoints.
-const MAX_ATTEMPTS: usize = 8;
+/// At most this many endpoint attempts per CONNECT or fetch, across all
+/// endpoints.
+pub(crate) const MAX_ATTEMPTS: usize = 8;
 
 /// Anything a CONNECT tunnel can be copied to: a direct TCP stream or a relay
 /// tunnel. A blanket impl covers every `AsyncRead + AsyncWrite` stream.
@@ -63,19 +64,6 @@ pub(crate) async fn handle_connect(
         Resolution::Bound(pool) => {
             connect_through_pool(req, state, &pools, pool, &host, port).await
         }
-    }
-}
-
-/// Absolute-form requests are fetch traffic. While pools are in play the fetch
-/// relay does not exist yet (M4), so they fail closed instead of going direct.
-pub(crate) fn fetch_unavailable(state: &ProxyState) -> Option<Response<ProxyBody>> {
-    let pools = state.pools.as_ref()?;
-    match pools.registry.resolve("http") {
-        Resolution::Legacy => None,
-        Resolution::Bound(_) | Resolution::Unbound => Some(text_response(
-            StatusCode::BAD_GATEWAY,
-            "fetch relay is not available\n",
-        )),
     }
 }
 
@@ -374,8 +362,8 @@ pub fn parse_authority(authority: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-/// The CONNECT setup deadline, or `None` when the budget overflows `Instant`.
-fn setup_deadline(now: Instant, budget: Duration) -> Option<Instant> {
+/// A setup deadline, or `None` when the budget overflows `Instant`.
+pub(crate) fn setup_deadline(now: Instant, budget: Duration) -> Option<Instant> {
     now.checked_add(budget)
 }
 

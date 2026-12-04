@@ -22,7 +22,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::{health::spawn_health_monitor, http_forward, pool::PoolRuntime};
+use crate::{health::spawn_health_monitor, pool::PoolRuntime};
 
 pub(crate) type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
@@ -162,10 +162,7 @@ async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody
         return crate::connect::handle_connect(req, state).await;
     }
     if req.uri().scheme().is_some() {
-        if let Some(unavailable) = crate::connect::fetch_unavailable(&state) {
-            return unavailable;
-        }
-        return http_forward::handle(req, &state).await;
+        return crate::fetch::handle(req, state).await;
     }
     text_response(
         StatusCode::BAD_REQUEST,

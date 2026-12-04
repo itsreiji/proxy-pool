@@ -60,7 +60,7 @@ pub fn parse_basic_auth(header: &str) -> Option<BasicCredentials> {
 /// The length is not secret: differing lengths are mixed into the result but
 /// do not cause an early return.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = (a.len() != b.len()) as u8;
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
@@ -120,5 +120,11 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn constant_time_compare_rejects_lengths_differing_by_a_multiple_of_256() {
+        assert!(!constant_time_eq(&[], &[0u8; 256]));
+        assert!(!constant_time_eq(&[0u8], &[0u8; 257]));
     }
 }

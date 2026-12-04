@@ -120,7 +120,7 @@ Dependencies (candidates): `tokio`, `hyper` + `hyper-util`, `tokio-tungstenite`,
 `serde` + `toml`, `clap`, `tracing` + `tracing-subscriber`, `dashmap` /
 `arc-swap`, `subtle`, `rand`, `uuid`.
 
-### 4.3 UI stack: Dioxus web (decided)
+### 4.2 UI stack: Dioxus web, client-side rendering (decided)
 
 The web UI is a Dioxus app (`dioxus`, web/fullstack target) served by the same
 axum server through `dioxus-fullstack`. The UI is written in Rust (RSX), so
@@ -140,8 +140,13 @@ JS contract. The UI is a WASM bundle rendered to the DOM in the browser.
 - Dioxus Desktop is not used for the Linux UI (web UI requested); the same
   components could later power a desktop build (WebKitGTK on Linux) without a
   rewrite.
+- Rendering mode: client-side rendering (CSR). The browser loads the WASM
+  bundle, renders the app, and fetches data from the API server functions;
+  the axum server does not render HTML for the app (no SSR, no hydration).
+  This keeps one build target for the UI and suits an admin panel behind a
+  login, where SEO is irrelevant.
 
-### 4.2 Data model (core)
+### 4.3 Data model (core)
 
 ```toml
 # ~/.config/proxy-pool/config.toml (0600)
@@ -286,7 +291,7 @@ From `internal/gui/assets/pools.js`, `internal/gui/proxy_pools.go` and
   4. Listeners & credentials: proxy bind, HTTP/HTTPS/SOCKS5 toggles, proxy user/pass, web user/pass, TLS cert/key paths.
   5. Bindings: client/listener -> ordered pools, legacy fallback toggle.
   6. Settings: theme, log level, export/import, about/version.
-- UI framework: Dioxus (web), routes with `dioxus-router`; see 4.3.
+- UI framework: Dioxus (web, client-side rendering), routes with `dioxus-router`; see 4.2.
 - English strings first, kept in one place in the `ui` crate so translation can follow.
 
 ## 8. CLI
@@ -349,6 +354,5 @@ Flags: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
 4. Single binary with embedded UI (default) vs an optional external asset directory.
 5. Tunnel framing: JSON handshake vs fully binary (default: binary after a small JSON handshake).
 6. Does the HTTPS listener ship in M1 or M6 (default M6)?
-7. Dioxus rendering mode: client-side rendering (WASM only) vs fullstack SSR + hydration (default: client-side rendering, with the axum server functions for data).
 
-Decided: UI stack is Dioxus web (section 4.3).
+Decided: UI stack is Dioxus web with client-side rendering (section 4.2).

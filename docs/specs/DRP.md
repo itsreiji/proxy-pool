@@ -80,7 +80,7 @@ Recovery: restore the previous binary and the matching config backup, run `check
 
 ## Recovery on a fresh machine
 
-- [ ] Install Rust 1.85+ or the packaged binary, and Node 22 if the Worker must be redeployed.
+- [ ] Install Rust 1.88+ or the packaged binary, and Node 22 if the Worker must be redeployed.
 - [ ] Restore the config to `$XDG_CONFIG_HOME/proxy-pool/config.toml` (or `~/.config/proxy-pool/config.toml`) with 0600 and a 0700 directory.
 - [ ] Run `proxy-pool check --config <path>`.
 - [ ] If the relay is enabled, confirm the Worker exists and the secret matches; otherwise CONNECT fails with 502.

@@ -11,7 +11,7 @@ Scope: how proxy-pool is built and deployed today (M1-M4) and what release packa
 
 ## Build
 
-Requirements: Rust 1.85 or newer (workspace `rust-version`), edition 2024, and a Linux host for the Linux targets. The Worker needs Node 22 and `wrangler`; its tests need no npm install. The Dioxus CLI (`dx`) is needed only for the UI, Planned (M5).
+Requirements: Rust 1.88 or newer (workspace `rust-version`), edition 2024, and a Linux host for the Linux targets. The Worker needs Node 22 and `wrangler`; its tests need no npm install. The Dioxus CLI (`dx`) is needed only for the UI, Planned (M5).
 
 ```sh
 cargo build --release

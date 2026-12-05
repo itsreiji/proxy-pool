@@ -1,7 +1,9 @@
 //! The `run` command: the proxy listener and the web console under one
 //! shutdown.
 
-use std::{future::Future, io::ErrorKind, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    future::Future, io::ErrorKind, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
+};
 
 use proxy_pool_core::{config::Config, pool::Registry};
 use proxy_pool_proxy::{
@@ -10,9 +12,13 @@ use proxy_pool_proxy::{
     server::ProxyServer,
 };
 use proxy_pool_server::{AppState, WebServer};
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::Error;
+
+/// How long a server task may take to drain before it is aborted, matching the
+/// proxy's own drain bound.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -68,8 +74,9 @@ pub async fn run(args: Args) -> Result<(), Error> {
 /// Serves the proxy and, unless `no_web`, the web console until `shutdown`
 /// resolves, then drains both and reports their addresses.
 ///
-/// The console persists through the default config path, like `run` without
-/// `--config`; `run` passes an explicit path through the path-aware variant.
+/// The web console persists config mutations (and a missing JWT secret) to
+/// [`Config::default_path`]. A caller with a custom config path must use the
+/// path-aware entry point instead: `run` does, with the path from `--config`.
 pub async fn serve(
     config: Config,
     no_web: bool,
@@ -104,15 +111,17 @@ pub(crate) async fn serve_with_path(
     // The proxy monitors endpoints only through a PoolRuntime. With no pools
     // the console would show every endpoint as `unknown` forever, so the web
     // server owns a monitor over all configured endpoints instead. It is
-    // detached like the proxy's: it observes the shutdown channel and exits on
-    // its own, so a slow probe never delays the drain.
-    if !no_web && pools.is_none() {
-        spawn_health_monitor(
+    // joined below with a bound, so a slow in-flight probe never delays the
+    // drain for longer than DRAIN_TIMEOUT.
+    let health_monitor = if !no_web && pools.is_none() {
+        Some(spawn_health_monitor(
             Arc::new(Registry::from_config(&config)),
             Arc::clone(&shared.health),
             shutdown_rx.clone(),
-        );
-    }
+        ))
+    } else {
+        None
+    };
 
     let (web_addr, web_task) = if no_web {
         (None, None)
@@ -134,8 +143,9 @@ pub(crate) async fn serve_with_path(
         (Some(addr), Some(task))
     };
 
-    // Both servers observe this one future; the proxy drains before the
-    // shutdown is relayed to the web server and the health monitor.
+    // The proxy observes the caller's future directly; once it resolves the
+    // accept loop stops and the shutdown is relayed to the web server and the
+    // health monitor, which drain while the proxy finishes its connections.
     proxy
         .serve(async move {
             shutdown.await;
@@ -143,13 +153,93 @@ pub(crate) async fn serve_with_path(
         })
         .await?;
 
-    if let Some(task) = web_task {
-        task.await
-            .map_err(|error| Error::Message(format!("web server task failed: {error}")))??;
-    }
+    // Both tasks are joined with the same bound, concurrently, so shutdown
+    // never waits more than DRAIN_TIMEOUT beyond the proxy's own drain.
+    let (web_result, ()) = tokio::join!(
+        async {
+            match web_task {
+                Some(task) => drain_web(task, DRAIN_TIMEOUT).await,
+                None => Ok(()),
+            }
+        },
+        async {
+            if let Some(monitor) = health_monitor {
+                stop_monitor(monitor, DRAIN_TIMEOUT).await;
+            }
+        },
+    );
+    web_result?;
 
     Ok(Serving {
         proxy: proxy_addr,
         web: web_addr,
     })
+}
+
+/// Waits for the web server to stop, aborting it once `limit` expires.
+async fn drain_web(task: JoinHandle<std::io::Result<()>>, limit: Duration) -> Result<(), Error> {
+    let mut task = task;
+    match tokio::time::timeout(limit, &mut task).await {
+        Ok(joined) => {
+            joined
+                .map_err(|error| Error::Message(format!("web server task failed: {error}")))??;
+            Ok(())
+        }
+        Err(_) => {
+            tracing::warn!(?limit, "web server did not drain in time; aborting");
+            task.abort();
+            let _ = task.await;
+            Ok(())
+        }
+    }
+}
+
+/// Waits for the health monitor to stop, aborting a probe that outlives
+/// `limit` so a slow endpoint never holds shutdown open.
+async fn stop_monitor(mut monitor: JoinHandle<()>, limit: Duration) {
+    if tokio::time::timeout(limit, &mut monitor).await.is_err() {
+        tracing::warn!(?limit, "health monitor did not stop in time; aborting");
+        monitor.abort();
+        let _ = monitor.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{drain_web, stop_monitor};
+
+    #[tokio::test]
+    async fn drain_web_aborts_a_server_that_does_not_finish() {
+        let task = tokio::spawn(async {
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        let started = Instant::now();
+        drain_web(task, Duration::from_millis(50))
+            .await
+            .expect("the bounded drain returns");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the drain bound is enforced"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_web_propagates_a_serving_error() {
+        let task = tokio::spawn(async { Err::<(), _>(std::io::Error::other("boom")) });
+        assert!(drain_web(task, Duration::from_secs(1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_monitor_aborts_a_probe_that_outlives_the_bound() {
+        let monitor = tokio::spawn(std::future::pending::<()>());
+        let started = Instant::now();
+        stop_monitor(monitor, Duration::from_millis(50)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the monitor bound is enforced"
+        );
+    }
 }

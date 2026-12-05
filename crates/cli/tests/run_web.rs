@@ -1,10 +1,15 @@
 //! `run` wiring: the proxy and the web console share one shutdown.
 //!
 //! `serve` hands back its addresses only when it stops, so a test that talks
-//! to a server while it runs must know the port in advance. Each test reserves
-//! one by binding `127.0.0.1:0` and releasing it, never a fixed port.
+//! to a server while it runs must know the port in advance. Ports are reserved
+//! by binding `127.0.0.1:0`, never fixed by hand.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
 
 use proxy_pool_cli::{
     Error,
@@ -21,22 +26,59 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(10);
 
-/// Reserves a free loopback port (bind `127.0.0.1:0`, read it, release it).
-fn loopback_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let addr = listener.local_addr().expect("the bound address");
-    drop(listener);
-    addr
+/// Every port handed to a test in this process.
+///
+/// A released ephemeral port can be handed out again by the OS, so once a test
+/// has used one it is never reused: two tests can never share a port.
+fn used_ports() -> &'static Mutex<HashSet<u16>> {
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    USED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn test_config() -> Config {
+/// Reserves `COUNT` distinct loopback ports by holding every bind until all
+/// are taken (the OS never hands one port to two live listeners), then
+/// releases them together for the servers to bind.
+fn reserve_ports<const COUNT: usize>() -> [SocketAddr; COUNT] {
+    let mut held = Vec::with_capacity(COUNT);
+    let mut addrs = Vec::with_capacity(COUNT);
+    while addrs.len() < COUNT {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        let fresh = used_ports()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(addr.port());
+        if fresh {
+            addrs.push(addr);
+            held.push(listener);
+        }
+    }
+    drop(held);
+    std::array::from_fn(|index| addrs[index])
+}
+
+fn loopback_addr() -> SocketAddr {
+    reserve_ports::<1>()[0]
+}
+
+fn loopback_pair() -> (SocketAddr, SocketAddr) {
+    let [proxy, web] = reserve_ports::<2>();
+    (proxy, web)
+}
+
+fn config_with(proxy: SocketAddr, web: SocketAddr) -> Config {
     let mut config = Config::default();
-    config.proxy.bind = loopback_addr();
-    config.web.bind = loopback_addr();
+    config.proxy.bind = proxy;
+    config.web.bind = web;
     // A fixed dummy secret keeps the web state from ever writing a config
     // file; no test here sends a credential.
     config.web.jwt_secret = Some("ab".repeat(32));
     config
+}
+
+fn test_config() -> Config {
+    let (proxy, web) = loopback_pair();
+    config_with(proxy, web)
 }
 
 /// Runs `serve` with a shutdown the test triggers.
@@ -188,6 +230,25 @@ async fn web_bind_is_respected() {
         Some(web),
         "the configured port is the one used"
     );
+}
+
+#[tokio::test]
+async fn ephemeral_web_bind_reports_the_resolved_port() {
+    let (proxy, _) = loopback_pair();
+    let config = config_with(proxy, "127.0.0.1:0".parse().expect("an address"));
+    let (task, shutdown) = start(config, false).await;
+
+    // A live request cannot reach a port-0 server (its address is unknown
+    // until bound), so the resolved address is asserted from `Serving` once
+    // serve returns: it is the listener's local_addr, read at bind time.
+    shutdown.send(()).expect("serve still listens");
+    let serving = task
+        .await
+        .expect("the serve task joins")
+        .expect("serve succeeds");
+    let web = serving.web.expect("the web server is on");
+    assert!(web.ip().is_loopback());
+    assert_ne!(web.port(), 0, "the ephemeral port is resolved");
 }
 
 #[tokio::test]

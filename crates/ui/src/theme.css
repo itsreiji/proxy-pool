@@ -1,0 +1,446 @@
+/* proxy-pool console: DESIGN.md tokens, light and dark.
+ *
+ * Every palette token from DESIGN.md is a custom property, unchanged. Two
+ * derived text tokens exist because the raw palette misses WCAG AA at 12px:
+ * --muted on --card in light is 3.66:1 and --red on --card is 4.38:1, so
+ * --muted-text (5.95:1) and --red-text (6.55:1) carry small text while the
+ * original tokens stay for dots, borders and soft fills. --on-accent is the
+ * readable foreground on an accent fill in each theme.
+ */
+
+:root,
+:root[data-theme="light"] {
+    color-scheme: light;
+
+    --bg: #f4f4f6;
+    --card: #ffffff;
+    --pill: #f1f1f4;
+    --line: #e3e3e8;
+    --fg: #1c1c21;
+    --muted: #85858d;
+    --accent: #4f46e5;
+    --accent-soft: #eeedfd;
+    --green: #189a58;
+    --amber: #b45309;
+    --red: #d64545;
+
+    --muted-text: #63636b;
+    --red-text: #b42323;
+    --on-accent: #ffffff;
+
+    --radius-control: 6px;
+    --radius-card: 8px;
+    --radius-dialog: 10px;
+
+    --font-ui: -apple-system, "Segoe UI", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+        color-scheme: dark;
+
+        --bg: #1a1a1e;
+        --card: #232327;
+        --pill: #2d2d33;
+        --line: #333339;
+        --fg: #ededf1;
+        --muted: #9c9ca6;
+        --accent: #a5b4fc;
+        --accent-soft: #2b2c47;
+        --green: #6fd99b;
+        --amber: #f2b544;
+        --red: #f28b82;
+
+        --muted-text: #9c9ca6;
+        --red-text: #f28b82;
+        --on-accent: #1a1a1e;
+    }
+}
+
+:root[data-theme="dark"] {
+    color-scheme: dark;
+
+    --bg: #1a1a1e;
+    --card: #232327;
+    --pill: #2d2d33;
+    --line: #333339;
+    --fg: #ededf1;
+    --muted: #9c9ca6;
+    --accent: #a5b4fc;
+    --accent-soft: #2b2c47;
+    --green: #6fd99b;
+    --amber: #f2b544;
+    --red: #f28b82;
+
+    --muted-text: #9c9ca6;
+    --red-text: #f28b82;
+    --on-accent: #1a1a1e;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    margin: 0;
+    min-height: 100%;
+}
+
+body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+h1,
+h2,
+h3,
+p {
+    margin: 0;
+}
+
+a {
+    color: var(--accent);
+}
+
+:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+}
+
+/* Shell */
+
+.shell {
+    display: grid;
+    grid-template-rows: auto auto 1fr;
+    min-height: 100vh;
+}
+
+.title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    padding: 10px 20px;
+    background: var(--card);
+    border-bottom: 1px solid var(--line);
+}
+
+.title-row__identity {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.title-row__name {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+}
+
+.title-row__role {
+    color: var(--muted-text);
+    font-size: 11px;
+}
+
+.nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    margin-left: auto;
+}
+
+.nav__link {
+    padding: 5px 10px;
+    border-radius: 999px;
+    color: var(--muted-text);
+    font-size: 12px;
+    text-decoration: none;
+}
+
+.nav__link:hover {
+    background: var(--pill);
+    color: var(--fg);
+}
+
+.nav__link--active {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.title-row__actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.content {
+    width: 100%;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 20px;
+}
+
+.gate {
+    width: min(560px, 100% - 40px);
+    margin: 40px auto;
+}
+
+/* Page skeleton */
+
+.page {
+    display: grid;
+    gap: 12px;
+}
+
+.page-header {
+    display: grid;
+    gap: 2px;
+}
+
+.page-title {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+}
+
+.page-subtitle {
+    color: var(--muted-text);
+    font-size: 11px;
+}
+
+/* Cards and forms */
+
+.card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+}
+
+.form {
+    display: grid;
+    gap: 12px;
+    margin-top: 16px;
+}
+
+.field {
+    display: grid;
+    gap: 4px;
+}
+
+.field__label {
+    color: var(--muted-text);
+    font-size: 11px;
+}
+
+.input {
+    width: 100%;
+    padding: 7px 9px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    background: var(--card);
+    color: var(--fg);
+    font: inherit;
+}
+
+.input:hover {
+    border-color: var(--muted);
+}
+
+.input:disabled {
+    background: var(--pill);
+    color: var(--muted-text);
+    cursor: not-allowed;
+}
+
+.field-error {
+    color: var(--red-text);
+}
+
+/* Buttons */
+
+.button {
+    padding: 6px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    background: var(--card);
+    color: var(--fg);
+    font: inherit;
+    cursor: pointer;
+}
+
+.button:hover:not(:disabled) {
+    background: var(--pill);
+}
+
+.button:disabled {
+    color: var(--muted-text);
+    cursor: progress;
+}
+
+.button--primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+}
+
+.button--primary:hover:not(:disabled) {
+    background: var(--accent);
+    opacity: 0.9;
+}
+
+.button--ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--muted-text);
+}
+
+.button--ghost:hover:not(:disabled) {
+    background: var(--pill);
+    color: var(--fg);
+}
+
+.theme-toggle {
+    white-space: nowrap;
+}
+
+/* Login */
+
+.login {
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+    padding: 24px;
+}
+
+.login__card {
+    width: min(360px, 100%);
+    padding: 24px;
+}
+
+.login__submit {
+    justify-self: start;
+}
+
+/* States */
+
+.empty-state {
+    padding: 24px;
+    border: 1px dashed var(--line);
+    border-radius: var(--radius-card);
+    background: var(--card);
+}
+
+.empty-state__text {
+    color: var(--muted-text);
+    max-width: 60ch;
+}
+
+.error-state {
+    display: grid;
+    justify-items: start;
+    gap: 8px;
+    padding: 16px;
+    border: 1px solid var(--red);
+    border-radius: var(--radius-card);
+    background: var(--card);
+}
+
+.error-state__text {
+    color: var(--red-text);
+}
+
+.loading-state {
+    display: grid;
+    gap: 8px;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--card);
+}
+
+.skeleton {
+    border-radius: var(--radius-control);
+    background: var(--pill);
+}
+
+.skeleton--title {
+    width: 30%;
+    height: 14px;
+}
+
+.skeleton--row {
+    width: 100%;
+    height: 28px;
+}
+
+/* Restart banner */
+
+.restart-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    padding: 8px 20px;
+    border-bottom: 1px solid var(--amber);
+    background: var(--card);
+}
+
+.restart-banner__text {
+    color: var(--fg);
+}
+
+.restart-banner .button {
+    margin-left: auto;
+}
+
+/* Status pills: color is always paired with a text label. */
+
+.status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 1px 8px 1px 6px;
+    border-radius: 999px;
+    background: var(--pill);
+    font-size: 11px;
+}
+
+.status__dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--muted);
+}
+
+.status--healthy .status__dot {
+    background: var(--green);
+}
+
+.status--degraded .status__dot {
+    background: var(--amber);
+}
+
+.status--dead .status__dot {
+    background: var(--red);
+}
+
+.mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+}

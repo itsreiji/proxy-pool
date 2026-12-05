@@ -1,12 +1,3 @@
-use dioxus::prelude::*;
-
 fn main() {
-    dioxus::launch(App);
-}
-
-#[component]
-fn App() -> Element {
-    rsx! {
-        h1 { "proxy-pool" }
-    }
+    dioxus::launch(proxy_pool_ui::app::App);
 }

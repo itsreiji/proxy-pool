@@ -15,6 +15,7 @@ embedded-ui = ["dep:include_dir"]
 [dependencies]
 proxy-pool-core.workspace = true
 proxy-pool-proxy.workspace = true
+proxy-pool-transport.workspace = true
 proxy-pool-deploy.workspace = true
 axum.workspace = true
 tokio.workspace = true

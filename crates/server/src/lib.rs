@@ -3,6 +3,7 @@
 //! [`app`] builds the router, [`WebServer`] owns the listener. Login, JWT
 //! sessions, the login rate limit and the CSRF check live in [`auth`].
 
+pub mod api;
 pub mod assets;
 pub mod auth;
 pub mod error;
@@ -33,6 +34,7 @@ pub fn app(state: AppState) -> Router {
     let guard_state = state.clone();
     let protected: Router<AppState> = Router::new()
         .route("/api/session", get(auth::session))
+        .merge(api::endpoints::router())
         // The bare prefix, a trailing slash and any deeper path are all
         // unknown API routes; mounting each form keeps them behind the guard
         // (`/api/{*rest}` does not match an empty rest).

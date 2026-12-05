@@ -59,6 +59,11 @@ enum SessionState {
 fn Shell() -> Element {
     let api = use_context::<ApiClient>();
     let navigator = use_navigator();
+    let current = use_route::<Route>();
+    let on_home = matches!(current, Route::Home {});
+    let on_listeners = matches!(current, Route::Listeners {});
+    let on_bindings = matches!(current, Route::Bindings {});
+    let on_settings = matches!(current, Route::Settings {});
     let mut session = use_signal(|| SessionState::Checking);
     let mut sign_out_error = use_signal(|| None::<String>);
     let api_for_check = api.clone();
@@ -119,24 +124,28 @@ fn Shell() -> Element {
                         Link {
                             class: "nav__link",
                             active_class: "nav__link--active",
+                            aria_current: if on_home { "page" } else { "false" },
                             to: Route::Home {},
                             "Pools"
                         }
                         Link {
                             class: "nav__link",
                             active_class: "nav__link--active",
+                            aria_current: if on_listeners { "page" } else { "false" },
                             to: Route::Listeners {},
                             "Listeners"
                         }
                         Link {
                             class: "nav__link",
                             active_class: "nav__link--active",
+                            aria_current: if on_bindings { "page" } else { "false" },
                             to: Route::Bindings {},
                             "Bindings"
                         }
                         Link {
                             class: "nav__link",
                             active_class: "nav__link--active",
+                            aria_current: if on_settings { "page" } else { "false" },
                             to: Route::Settings {},
                             "Settings"
                         }

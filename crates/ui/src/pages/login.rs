@@ -129,7 +129,7 @@ pub fn Login() -> Element {
     };
 
     rsx! {
-        section { class: "login",
+        main { class: "login",
             div { class: "card login__card", {body} }
         }
     }

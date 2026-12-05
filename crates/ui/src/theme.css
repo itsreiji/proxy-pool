@@ -4,8 +4,12 @@
  * derived text tokens exist because the raw palette misses WCAG AA at 12px:
  * --muted on --card in light is 3.66:1 and --red on --card is 4.38:1, so
  * --muted-text (5.95:1) and --red-text (6.55:1) carry small text while the
- * original tokens stay for dots, borders and soft fills. --on-accent is the
- * readable foreground on an accent fill in each theme.
+ * original tokens stay for dots, borders and soft fills. --green (3.62:1 on
+ * --card in light), --amber and the raw --red/--muted are non-text only:
+ * status dots, borders and fills, each paired with a text label. --control-line
+ * (3.66:1 light, 5.76:1 dark) meets WCAG 1.4.11 for input boundaries, and
+ * --on-accent is the readable foreground on an accent fill in each theme.
+ * Task 14 reconciles DESIGN.md with the derived tokens.
  */
 
 :root,
@@ -26,6 +30,7 @@
 
     --muted-text: #63636b;
     --red-text: #b42323;
+    --control-line: #85858d;
     --on-accent: #ffffff;
 
     --radius-control: 6px;
@@ -54,6 +59,7 @@
 
         --muted-text: #9c9ca6;
         --red-text: #f28b82;
+        --control-line: #9c9ca6;
         --on-accent: #1a1a1e;
     }
 }
@@ -75,6 +81,7 @@
 
     --muted-text: #9c9ca6;
     --red-text: #f28b82;
+    --control-line: #9c9ca6;
     --on-accent: #1a1a1e;
 }
 
@@ -250,7 +257,7 @@ a {
 .input {
     width: 100%;
     padding: 7px 9px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius-control);
     background: var(--card);
     color: var(--fg);
@@ -258,7 +265,7 @@ a {
 }
 
 .input:hover {
-    border-color: var(--muted);
+    border-color: var(--fg);
 }
 
 .input:disabled {
@@ -275,7 +282,7 @@ a {
 
 .button {
     padding: 6px 12px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius-control);
     background: var(--card);
     color: var(--fg);
@@ -289,7 +296,7 @@ a {
 
 .button:disabled {
     color: var(--muted-text);
-    cursor: progress;
+    cursor: not-allowed;
 }
 
 .button--primary {

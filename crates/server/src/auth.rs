@@ -243,8 +243,8 @@ fn is_state_changing(method: &Method) -> bool {
 }
 
 /// Accepts a request with no `Origin`/`Referer`, or one whose origin matches
-/// the `Host` header. Anything unparsable is refused.
-fn same_origin(headers: &HeaderMap) -> bool {
+/// the request's scheme, host and port. Anything unparsable is refused.
+fn same_origin(headers: &HeaderMap, request_scheme: &str) -> bool {
     let Some(value) = headers
         .get(header::ORIGIN)
         .or_else(|| headers.get(header::REFERER))
@@ -257,7 +257,7 @@ fn same_origin(headers: &HeaderMap) -> bool {
     let Ok(url) = Url::parse(raw) else {
         return false;
     };
-    if !matches!(url.scheme(), "http" | "https") {
+    if !matches!(url.scheme(), "http" | "https") || url.scheme() != request_scheme {
         return false;
     }
     let Some(host) = headers
@@ -266,7 +266,7 @@ fn same_origin(headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    let default_port = if url.scheme() == "https" { 443 } else { 80 };
+    let default_port = if request_scheme == "https" { 443 } else { 80 };
     let (host_name, host_port) = split_host(host, default_port);
     let origin_host = url.host_str().unwrap_or_default();
     normalize_host(origin_host).eq_ignore_ascii_case(normalize_host(host_name))
@@ -295,7 +295,10 @@ fn split_host(host: &str, default_port: u16) -> (&str, u16) {
 
 /// Refuses a state-changing request whose origin is not this server.
 pub async fn csrf_check(request: Request, next: Next) -> Response {
-    if is_state_changing(request.method()) && !same_origin(request.headers()) {
+    // The web server is plain HTTP in M5; an absolute-form URI still carries
+    // its own scheme.
+    let scheme = request.uri().scheme_str().unwrap_or("http").to_owned();
+    if is_state_changing(request.method()) && !same_origin(request.headers(), &scheme) {
         return ApiError::forbidden("cross-origin request refused").into_response();
     }
     next.run(request).await
@@ -445,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn same_origin_matches_the_host_header() {
+    fn same_origin_matches_scheme_host_and_port() {
         let headers = |pairs: &[(header::HeaderName, &str)]| {
             let mut map = HeaderMap::new();
             for (name, value) in pairs {
@@ -454,32 +457,53 @@ mod tests {
             map
         };
         let host = (header::HOST, "127.0.0.1:8787");
-        let origin = (header::ORIGIN, "http://127.0.0.1:8787");
-        assert!(same_origin(&headers(&[])), "no origin header is allowed");
-        assert!(same_origin(&headers(&[host.clone(), origin])));
+        let http_origin = (header::ORIGIN, "http://127.0.0.1:8787");
+        let https_origin = (header::ORIGIN, "https://127.0.0.1:8787");
         assert!(
-            !same_origin(&headers(&[
-                host.clone(),
-                (header::ORIGIN, "https://evil.example")
-            ])),
+            same_origin(&headers(&[]), "http"),
+            "no origin header is allowed"
+        );
+        assert!(same_origin(&headers(&[host.clone(), http_origin]), "http"));
+        assert!(
+            !same_origin(&headers(&[host.clone(), https_origin.clone()]), "http"),
+            "an https origin is refused for an http request"
+        );
+        assert!(
+            same_origin(&headers(&[host.clone(), https_origin]), "https"),
+            "the same origin is allowed when the scheme matches"
+        );
+        assert!(
+            !same_origin(
+                &headers(&[host.clone(), (header::ORIGIN, "https://evil.example")]),
+                "http"
+            ),
             "a foreign origin is refused"
         );
         assert!(
-            !same_origin(&headers(&[(header::ORIGIN, "http://127.0.0.1:8787")])),
+            !same_origin(
+                &headers(&[(header::ORIGIN, "http://127.0.0.1:8787")]),
+                "http"
+            ),
             "an origin without a host header cannot be checked"
         );
         assert!(
-            same_origin(&headers(&[
-                host,
-                (header::REFERER, "http://127.0.0.1:8787/pools?tab=bindings")
-            ])),
+            same_origin(
+                &headers(&[
+                    host,
+                    (header::REFERER, "http://127.0.0.1:8787/pools?tab=bindings")
+                ]),
+                "http"
+            ),
             "a referer with a path matches"
         );
         assert!(
-            !same_origin(&headers(&[
-                (header::HOST, "127.0.0.1:8787"),
-                (header::ORIGIN, "http://127.0.0.1:9999")
-            ])),
+            !same_origin(
+                &headers(&[
+                    (header::HOST, "127.0.0.1:8787"),
+                    (header::ORIGIN, "http://127.0.0.1:9999")
+                ]),
+                "http"
+            ),
             "a different port is a different origin"
         );
     }

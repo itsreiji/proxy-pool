@@ -323,6 +323,50 @@ async fn api_requires_session_when_password_is_set() {
 }
 
 #[tokio::test]
+async fn every_api_path_requires_a_session_including_the_bare_prefix() {
+    let (_dir, client) = Client::authed();
+
+    for path in ["/api", "/api/", "/api/does-not-exist"] {
+        let response = client
+            .send(
+                Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("a request"),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} is guarded"
+        );
+        let value = body_json(response).await;
+        assert_eq!(value["error"], "unauthorized", "{path}");
+    }
+
+    let login = client.send(login_request(USERNAME, &password())).await;
+    let cookie = session_cookie(&login);
+    for path in ["/api", "/api/", "/api/does-not-exist"] {
+        let response = client
+            .send(
+                Request::builder()
+                    .uri(path)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("a request"),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{path} is a 404 once authenticated"
+        );
+        let value = body_json(response).await;
+        assert_eq!(value["error"], "not_found", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn state_changing_request_with_foreign_origin_is_403() {
     let (_dir, client) = Client::authed();
 
@@ -419,6 +463,49 @@ async fn missing_jwt_secret_is_generated_and_persisted() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_text(response).await;
     assert!(!body.contains(&secret), "the JWT secret is never returned");
+}
+
+#[test]
+fn startup_fails_when_the_jwt_secret_cannot_be_persisted() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut config = auth_config();
+    config.web.jwt_secret = None;
+    let path = common::write_config(&dir, &config);
+
+    // A directory at the atomic-save temp path makes the save fail
+    // deterministically, even when the test runs as root.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::create_dir(std::path::PathBuf::from(tmp)).expect("the temp path is a directory");
+
+    let error = match AppState::load(path.clone()) {
+        Ok(_) => panic!("the server refuses to start"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("web auth"),
+        "the error names the auth failure: {error}"
+    );
+
+    let saved = Config::load(&path).expect("the config is still valid");
+    assert!(
+        saved.web.jwt_secret.is_none(),
+        "a failed save never leaves a secret behind"
+    );
+
+    // Once the obstruction is gone, startup succeeds and persists a secret:
+    // nothing ephemeral was cached by the failed attempt.
+    std::fs::remove_dir(
+        path.parent()
+            .expect("the config has a parent")
+            .join("config.toml.tmp"),
+    )
+    .expect("the obstruction is removed");
+    let state = AppState::load(path).expect("the server starts once the config is writable");
+    assert!(
+        state.store().snapshot().web.jwt_secret.is_some(),
+        "a real secret is persisted"
+    );
 }
 
 #[test]

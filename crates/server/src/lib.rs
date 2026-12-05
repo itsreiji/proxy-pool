@@ -33,7 +33,11 @@ pub fn app(state: AppState) -> Router {
     let guard_state = state.clone();
     let protected: Router<AppState> = Router::new()
         .route("/api/session", get(auth::session))
+        // The bare prefix, a trailing slash and any deeper path are all
+        // unknown API routes; mounting each form keeps them behind the guard
+        // (`/api/{*rest}` does not match an empty rest).
         .route("/api", any(api_not_found))
+        .route("/api/", any(api_not_found))
         .route("/api/{*rest}", any(api_not_found))
         .route_layer(middleware::from_fn_with_state(
             guard_state,

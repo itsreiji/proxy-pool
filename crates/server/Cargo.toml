@@ -6,20 +6,26 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Embeds the built Dioxus bundle from crates/ui/dist. The release gate builds
+# the bundle first and enables this; a clean checkout builds without it.
+embedded-ui = ["dep:include_dir"]
+
 [dependencies]
 proxy-pool-core.workspace = true
 proxy-pool-proxy.workspace = true
 proxy-pool-deploy.workspace = true
 axum.workspace = true
 tokio.workspace = true
-tower.workspace = true
+tower = { workspace = true, features = ["util"] }
 tower-http.workspace = true
 jsonwebtoken.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tracing.workspace = true
-include_dir.workspace = true
+include_dir = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

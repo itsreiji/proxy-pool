@@ -58,8 +58,16 @@ fn assert_entry_point(body: &str) {
         "without the feature the built-in notice is served: {body}"
     );
     #[cfg(feature = "embedded-ui")]
-    assert!(
-        body.to_lowercase().contains("<html"),
-        "the embedded bundle's index is served: {body}"
-    );
+    {
+        // The notice also contains `<html`, so assert a marker unique to the
+        // real Dioxus bundle.
+        assert!(
+            body.contains(r#"<div id="main">"#),
+            "the embedded bundle's index is served: {body}"
+        );
+        assert!(
+            !body.contains("UI not built"),
+            "the notice must not be served with the feature on: {body}"
+        );
+    }
 }

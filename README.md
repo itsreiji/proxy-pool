@@ -23,8 +23,9 @@ cargo install dioxus-cli --version 0.7.10 --locked
 ```
 
 Build the UI bundle with `crates/ui/build.sh` (runs `dx bundle --release`
-and syncs the output into `crates/ui/dist`); `cargo` alone embeds the
-committed placeholder.
+and syncs the output into `crates/ui/dist`). The bundle is embedded only when
+the server is built with `--features embedded-ui`; a plain `cargo build`
+serves a built-in "UI not built" notice instead.
 
 - Spec: [docs/PLAN.md](docs/PLAN.md)
 - UI design direction: [DESIGN.md](DESIGN.md)

@@ -69,8 +69,7 @@ async fn unknown_api_path_returns_the_error_envelope() {
 #[tokio::test]
 async fn web_server_binds_loopback_and_serves_healthz() {
     let (_dir, state) = common::test_state(common::test_config());
-    let web = common::test_config().web;
-    let server = WebServer::bind(web, state).expect("the server binds");
+    let server = WebServer::bind(state).expect("the server binds");
     let addr = server.local_addr();
     assert!(addr.ip().is_loopback(), "tests bind loopback only");
     assert_ne!(addr.port(), 0, "the ephemeral port is resolved");

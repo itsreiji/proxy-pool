@@ -15,7 +15,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use proxy_pool_core::config::WebConfig;
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -49,8 +48,20 @@ pub struct WebServer {
 }
 
 impl WebServer {
-    /// Binds `web.bind` (loopback in tests) without starting to serve.
-    pub fn bind(web: WebConfig, state: AppState) -> io::Result<Self> {
+    /// Binds the `[web]` address from the state's config (loopback in tests).
+    ///
+    /// The address comes from the validated config, never from a caller's
+    /// separate value, and the loopback/password rule is re-checked here so a
+    /// state built around an unvalidated config cannot start an
+    /// unauthenticated non-loopback listener.
+    pub fn bind(state: AppState) -> io::Result<Self> {
+        let web = state.store().snapshot().web;
+        if !web.bind.ip().is_loopback() && web.password_hash.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "web bind is not loopback and no web password is set",
+            ));
+        }
         let listener = std::net::TcpListener::bind(web.bind)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -75,5 +86,58 @@ impl WebServer {
         axum::serve(listener, self.router)
             .with_graceful_shutdown(shutdown)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::PathBuf,
+        sync::{Arc, RwLock},
+        time::Instant,
+    };
+
+    use proxy_pool_core::config::{Config, WebConfig};
+    use proxy_pool_proxy::pool::SharedRuntime;
+
+    use super::{AppState, WebServer};
+
+    fn state_with(web: WebConfig) -> AppState {
+        let config = Config {
+            web,
+            ..Config::default()
+        };
+        let shared = SharedRuntime::from_config(&config);
+        AppState {
+            config: Arc::new(RwLock::new(config)),
+            config_path: PathBuf::new(),
+            shared,
+            started: Instant::now(),
+            version: "test",
+        }
+    }
+
+    #[test]
+    fn bind_refuses_a_non_loopback_bind_without_a_password() {
+        let web = WebConfig {
+            bind: "0.0.0.0:0".parse().expect("an address"),
+            ..WebConfig::default()
+        };
+        let error = match WebServer::bind(state_with(web)) {
+            Ok(_) => panic!("the listener is refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn bind_uses_the_states_web_bind() {
+        let web = WebConfig {
+            bind: "127.0.0.1:0".parse().expect("an address"),
+            ..WebConfig::default()
+        };
+        let server = WebServer::bind(state_with(web)).expect("the listener binds");
+        assert!(server.local_addr().ip().is_loopback());
+        assert_ne!(server.local_addr().port(), 0);
     }
 }

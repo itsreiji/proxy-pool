@@ -2,7 +2,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::Instant,
 };
 
@@ -66,6 +66,10 @@ impl AppState {
 /// Every mutation is applied to a clone, validated, saved atomically and only
 /// then swapped into memory, so a failed save can never leave memory and disk
 /// diverged.
+///
+/// The lock is not reentrant: a closure passed to [`ConfigStore::mutate`] must
+/// not call [`ConfigStore::snapshot`] or [`ConfigStore::mutate`] on the same
+/// store, or it deadlocks.
 #[derive(Clone)]
 pub struct ConfigStore {
     config: Arc<RwLock<Config>>,
@@ -73,27 +77,25 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    /// A consistent copy of the running config.
-    pub fn snapshot(&self) -> Result<Config, ApiError> {
-        self.config
-            .read()
-            .map(|config| config.clone())
-            .map_err(|_| ApiError::Internal("config lock poisoned".into()))
+    /// A consistent copy of the running config under a read lock.
+    ///
+    /// A poisoned lock (a closure panicked while mutating) is recovered: the
+    /// config is only swapped after a successful save, so the contents are
+    /// still consistent.
+    pub fn snapshot(&self) -> Config {
+        self.read().clone()
     }
 
     /// Clones, mutates, validates, saves atomically, then swaps.
     ///
     /// On any error memory is unchanged: a save failure leaves the running
     /// config exactly as it was. This does blocking file I/O, so async callers
-    /// run it on a blocking thread.
+    /// use [`ConfigStore::mutate_async`] instead.
     pub fn mutate<T>(
         &self,
         mutate: impl FnOnce(&mut Config) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        let mut guard = self
-            .config
-            .write()
-            .map_err(|_| ApiError::Internal("config lock poisoned".into()))?;
+        let mut guard = self.write();
         let mut candidate = guard.clone();
         let value = mutate(&mut candidate)?;
         candidate.validate().map_err(ApiError::from)?;
@@ -103,6 +105,32 @@ impl ConfigStore {
         })?;
         *guard = candidate;
         Ok(value)
+    }
+
+    /// [`ConfigStore::mutate`] on a blocking thread, so a handler never blocks
+    /// the async runtime on the config file write.
+    pub async fn mutate_async<T>(
+        &self,
+        mutate: impl FnOnce(&mut Config) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+    {
+        let store = self.clone();
+        match tokio::task::spawn_blocking(move || store.mutate(mutate)).await {
+            Ok(result) => result,
+            // The closure panicked; its message is not forwarded because it
+            // may quote config contents.
+            Err(_) => Err(ApiError::Internal("config task failed".into())),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Config> {
+        self.config.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Config> {
+        self.config.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -357,5 +385,65 @@ mod tests {
         let _: PathBuf = state.config_path.clone();
         let _: &ConfigStore = &store;
         let _: SharedRuntime = state.shared;
+    }
+
+    #[test]
+    fn a_panicking_closure_does_not_brick_the_store() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+        let store = state.store();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.mutate(|config| -> Result<(), ApiError> {
+                config.web.username = "panicked".into();
+                panic!("a closure panics while holding the write lock")
+            })
+        }));
+        assert!(panicked.is_err(), "the closure panicked");
+
+        assert_eq!(
+            store.snapshot().web.username,
+            "admin",
+            "the candidate was never swapped into memory"
+        );
+        store
+            .mutate(|config| {
+                config.web.username = "recovered".into();
+                Ok(())
+            })
+            .expect("the poisoned lock is recovered");
+        assert_eq!(store.snapshot().web.username, "recovered");
+        assert_eq!(
+            Config::load(&state.config_path)
+                .expect("the file is valid")
+                .web
+                .username,
+            "recovered"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutate_async_runs_off_the_runtime_and_persists() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+
+        let returned = state
+            .store()
+            .mutate_async(|config| {
+                config.web.username = "async".into();
+                Ok(7)
+            })
+            .await
+            .expect("the async mutation succeeds");
+
+        assert_eq!(returned, 7, "the closure result is returned");
+        assert_eq!(state.store().snapshot().web.username, "async");
+        assert_eq!(
+            Config::load(&state.config_path)
+                .expect("the file is valid")
+                .web
+                .username,
+            "async"
+        );
     }
 }

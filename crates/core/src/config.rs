@@ -590,7 +590,12 @@ impl Config {
         let text = toml::to_string_pretty(self)?;
         let tmp = tmp_path(path);
         write_private_file(&tmp, text.as_bytes())?;
-        fs::rename(&tmp, path)?;
+        if let Err(error) = fs::rename(&tmp, path) {
+            // The temp file holds secrets (token, password hash); never leave
+            // it behind when the atomic swap fails.
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -1329,5 +1334,21 @@ auth = {{ type = "token", token = {secret} }}
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_failed_rename_removes_the_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Renaming a file onto a directory fails, which forces the atomic
+        // swap to fail after the secret-bearing temp file was written.
+        fs::create_dir(&path).unwrap();
+
+        Config::default().save(&path).unwrap_err();
+
+        assert!(
+            !tmp_path(&path).exists(),
+            "the temp file must not outlive a failed save"
+        );
     }
 }

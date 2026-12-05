@@ -1,7 +1,7 @@
 //! JSON DTOs shared by the web server and the UI.
 //!
 //! The module is serde-only so it also compiles to WASM. Secrets are
-//! write-only: responses carry `has_token` / `has_pass`, never a token or a
+//! write-only: responses carry `hasToken` / `hasPass`, never a token or a
 //! password value, and the request types that do carry them redact their
 //! [`std::fmt::Debug`] output.
 
@@ -35,8 +35,10 @@ pub struct EndpointSummary {
     pub failures: u64,
     pub latency_ms: Option<u64>,
     /// A token is configured; the value is never exposed.
+    #[serde(rename = "hasToken")]
     pub has_token: bool,
     /// A basic-auth password is configured; the value is never exposed.
+    #[serde(rename = "hasPass")]
     pub has_pass: bool,
 }
 
@@ -357,8 +359,23 @@ mod tests {
             "the token value must never be serialized"
         );
         assert!(
-            json.contains("\"has_token\":true"),
-            "the presence flag is serialized"
+            json.contains("\"hasToken\":true"),
+            "the presence flag is serialized as hasToken"
+        );
+        assert!(
+            !json.contains("has_token"),
+            "the wire name is camelCase, not snake_case"
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).expect("the summary is JSON");
+        assert_eq!(
+            value.get("hasToken").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "the exact wire key is hasToken"
+        );
+        assert_eq!(
+            value.get("hasPass").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "the exact wire key is hasPass"
         );
 
         let pass = "dummy-pass-value";
@@ -378,8 +395,23 @@ mod tests {
             "the password value must never be serialized"
         );
         assert!(
-            json.contains("\"has_pass\":true"),
-            "the presence flag is serialized"
+            json.contains("\"hasPass\":true"),
+            "the presence flag is serialized as hasPass"
+        );
+        assert!(
+            !json.contains("has_pass"),
+            "the wire name is camelCase, not snake_case"
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).expect("the summary is JSON");
+        assert_eq!(
+            value.get("hasPass").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "the exact wire key is hasPass"
+        );
+        assert_eq!(
+            value.get("hasToken").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "the exact wire key is hasToken"
         );
     }
 
@@ -460,6 +492,31 @@ mod tests {
             user: None,
             pass: None,
         });
+
+        // Partial PATCH payloads: an omitted field stays `None`, so the
+        // server keeps the stored value.
+        let patch: EndpointUpdate =
+            serde_json::from_str(r#"{"enabled": false}"#).expect("a partial patch deserializes");
+        assert_eq!(patch.enabled, Some(false));
+        assert!(patch.name.is_none(), "an omitted field stays None");
+        assert!(patch.auth.is_none(), "an omitted auth stays None");
+
+        let empty: EndpointUpdate =
+            serde_json::from_str("{}").expect("an empty patch deserializes");
+        assert_eq!(empty, EndpointUpdate::default());
+
+        let auth: AuthInput = serde_json::from_str("{}").expect("an empty auth input deserializes");
+        assert_eq!(auth, AuthInput::default());
+
+        // `Some(vec![])` is an explicit clear of a list; an absent field keeps
+        // the stored list. The two are not the same request.
+        let clear: EndpointUpdate = serde_json::from_str(r#"{"allowed_origins": []}"#)
+            .expect("a list-clearing patch deserializes");
+        assert_eq!(clear.allowed_origins, Some(Vec::new()));
+        assert!(
+            EndpointUpdate::default().allowed_origins.is_none(),
+            "an absent list is not an empty list"
+        );
         roundtrip(&PoolCreate {
             name: "default".into(),
             strategy: Strategy::Sticky,

@@ -1,9 +1,9 @@
 # API specification
 
 Status: proxy client API and Worker relay protocol implemented (M1-M4); CLI
-partly implemented (`deploy vercel` exists); web API planned (M5). Planned
-behavior is labeled `Planned (M5-M7)` and is not available today. Production
-provider fetch egress is disabled (section 2.7).
+implemented for `init`, `run`, `check` and `deploy vercel`; web API implemented
+(M5, section 4). Behavior still planned is labeled `Planned (M6-M7)`.
+Production provider fetch egress is disabled (section 2.7).
 
 ## 1. Proxy client API (implemented)
 
@@ -286,7 +286,7 @@ bound pool, an admission-anchored deadline and no replay after dispatch.
 | Command | Flags | Behavior |
 | --- | --- | --- |
 | `proxy-pool init` | `--config <path>`, `--force` | Refuses an existing file without `--force`; generates 16-character passwords for web and proxy, a 32-byte hex JWT secret, saves hashes, prints the plaintext passwords once |
-| `proxy-pool run` | `--config <path>`, `--bind <addr>` | Loads and validates config, overrides the proxy bind, serves until Ctrl-C, drains connections for up to 5 seconds |
+| `proxy-pool run` | `--config <path>`, `--bind <addr>`, `--no-web` | Loads and validates config, overrides the proxy bind, starts the proxy and the web console on `[web].bind` (unless `--no-web`), serves until Ctrl-C, drains both for up to 5 seconds |
 | `proxy-pool check` | `--config <path>` | Loads and validates config, prints a summary; it does not test endpoints today |
 | `proxy-pool deploy vercel` | `--config <path>`, `--project <name>`, `--origin <https-origin>` (repeatable), `--endpoint-name <name>`, `--token-stdin` | Packages and deploys the Vercel fetch adapter, verifies deployment identity and health, then registers a fetch-only local endpoint |
 
@@ -325,22 +325,140 @@ Logging uses `RUST_LOG` through `EnvFilter`, default `info`.
 | `proxy-pool status` | Endpoint health summary |
 | `proxy-pool import <file>` | Import endpoints and pools |
 
-PLAN 8 also lists `--no-web`, `--log-level` and `--json`; these are not
-implemented today.
+PLAN 8 also lists `--log-level` and `--json`; these are not implemented
+today. `--no-web` is implemented.
 
-## 4. Web API (planned, M5)
+## 4. Web API (implemented M5)
 
-The axum server will listen on `[web].bind` (default `127.0.0.1:8787`) and serve
-the Dioxus client-side bundle plus JSON server functions. Exact paths and
-payloads are not specified in `docs/PLAN.md`, so they are deliberately not
-fixed here.
+The axum server listens on `[web].bind` (default `127.0.0.1:8787`) and serves
+the Dioxus client-side bundle plus a JSON API under `/api`. `proxy-pool run`
+starts it with the proxy; `--no-web` disables it. The contract is plain JSON
+REST, a recorded deviation from the server-function wording in PLAN 4.2:
+client-side rendering has no SSR benefit, and REST is testable with
+`tower::ServiceExt` without a Dioxus runtime. The CLI can use the same API.
 
-| Aspect | Contract |
+### 4.1 Authentication and session
+
+- `POST /api/login` takes `{username, password}`, compares `[web].username`
+  in constant time and verifies `[web].password_hash` with Argon2id.
+- On success it sets a `proxy_pool_session` cookie: an HS256 JWT with `sub`,
+  `iat` and `exp`, `HttpOnly`, `SameSite=Strict`, `Path=/`, TTL
+  `jwt_ttl_minutes` (default 720). `POST /api/logout` clears it.
+- `[web].jwt_secret` is generated on first start when absent and persisted
+  atomically with 0600; if it cannot be saved the web server refuses to start.
+- Five login failures per minute per client address are allowed, then 429
+  with `Retry-After`; a success resets the count.
+- State-changing requests are checked for same origin (`Origin`/`Referer`
+  when present).
+- `/api/*` is open only when `[web].password_hash` is none AND the bind is
+  loopback. A non-loopback bind without a password is refused at startup.
+  `/healthz` is always unauthenticated.
+
+### 4.2 Routes
+
+| Method and path | Purpose |
 | --- | --- |
-| Login | Verify `[web].username` and `[web].password_hash`; rate limit failures |
-| Session | JWT (HS256) in an `HttpOnly`, `SameSite=Strict` cookie, TTL `jwt_ttl_minutes` (default 720); logout clears it |
-| Resources | JSON for pools, endpoints, bindings, traffic, logs, deploy and test results, export/import, settings |
-| Endpoint filters | `q`, `kind`, `enabled`, `health`, `sort`, `order` (PLAN 6.2.3) |
-| Secrets | Write-only: responses expose `hasToken` / `hasPass`, never the value |
-| Conflicts | Delete of a referenced endpoint or pool returns a conflict response with the reason |
-| Errors | No error envelope is defined yet; do not assume one |
+| `POST /api/login` | Log in and set the session cookie |
+| `POST /api/logout` | Clear the session cookie |
+| `GET /api/session` | Current user and expiry (`SessionInfo`) |
+| `GET /api/overview` | Traffic totals and one row per endpoint |
+| `GET /api/endpoints` | Registry rows; filters `q`, `kind`, `enabled`, `health`, `sort`, `order` |
+| `POST /api/endpoints` | Create a manual endpoint |
+| `PATCH /api/endpoints/{id}` | Edit; blank auth keeps the stored secret |
+| `DELETE /api/endpoints/{id}` | 409 while a pool or binding uses it |
+| `POST /api/endpoints/{id}/test` | Manual health probe; reports only |
+| `POST /api/endpoints/bulk` | Enable, disable or test a set of ids |
+| `GET /api/pools` | Pools with members |
+| `POST /api/pools` | Create a pool |
+| `PATCH /api/pools/{id}` | Edit strategy, window, members, enabled |
+| `DELETE /api/pools/{id}` | 409 while a binding uses it |
+| `POST /api/pools/{id}/test` | Bounded fan-out test over members |
+| `GET /api/bindings` | Bindings list |
+| `PUT /api/bindings/{client}` | Replace a binding (ordered pool ids, legacy fallback) |
+| `DELETE /api/bindings/{client}` | Remove a binding |
+| `GET /api/settings` | Listener, credential presence, relay and version summary |
+| `GET /api/export` | Config as TOML; secrets only when explicitly confirmed |
+| `POST /api/import` | Merge endpoints, pools and bindings from TOML |
+| `POST /api/deploy/vercel` | Deploy the Vercel fetch relay and register the endpoint |
+| `GET /healthz` | Unauthenticated liveness |
+
+`GET /api/connections` and `GET /api/logs` are M6: no connection registry or
+log buffer exists in M5, so the routes are not mounted.
+
+### 4.3 Resources and DTOs
+
+- DTOs live in `proxy_pool_core::api`, shared by server and UI. `Json<Config>`
+  is never returned.
+- `EndpointSummary` is `{id, name, kind, endpoint, capabilities,
+  allowed_origins, enabled, health, in_flight, attempts, successes, failures,
+  latency_ms, hasToken, hasPass}`. `hasToken`/`hasPass` are presence flags;
+  no credential is ever serialized.
+- `GET /api/endpoints` filters: `q` matches name, id or URL case-insensitively;
+  `kind` is `cloudflare` or `vercel`; `enabled` is `true` or `false`; `health`
+  is `unknown`, `healthy` or `dead`; `sort` is `name`, `id`, `kind` or `health`;
+  `order` is `asc` or `desc`. An invalid value is a 400.
+- Binding clients accepted in M5: `*` and `http`. Any other client is a 400
+  naming the accepted set.
+- `POST /api/endpoints/bulk` takes `{ids, action}` with `action` `enable`,
+  `disable` or `test`, and returns one `{id, status, latency_ms, error}` per
+  id.
+- Manual tests return `EndpointTestReport {status, latency_ms, error}` or
+  `PoolTestReport {pool_id, members: [{endpoint_id, endpoint_name, status,
+  latency_ms, error}]}`. A pool test probes at most four members at a time.
+  Both never write routing health.
+- The Vercel deploy request is `DeployVercelRequest {project, origins,
+  endpoint_name, token}`. The token is used once, never stored in the config
+  and never returned; `Debug` redacts it. The response is
+  `DeployVercelResponse {endpoint_id, endpoint_name, endpoint_url, updated}`.
+- `GET /api/settings` returns `SettingsSummary {version, log_level, web,
+  proxy, relay}`. Credentials and TLS files appear as presence flags
+  (`has_password`, `has_token`, `has_pass`, `has_tls_cert`, `has_tls_key`),
+  never as values or paths.
+- `ImportReport {imported_endpoints, imported_pools, imported_bindings}`.
+
+### 4.4 Export and import
+
+`GET /api/export` returns the full config as `application/toml` with
+`Cache-Control: no-store` and every secret redacted by default (web and proxy
+password hashes, JWT secret, relay token and password, endpoint token or
+password).
+
+Secrets are included only when both conditions hold:
+
+1. the query is `?secrets=true` (absent and `false` redact; any other value is
+   a 400), and
+2. the request carries `X-Export-Secrets: confirm`.
+
+`?secrets=true` without the header is a 400. The redacted export keeps the
+non-secret shape, including endpoint ids, names and Basic usernames.
+
+`POST /api/import` accepts a TOML body (the same shape as an export). It
+merges endpoints, pools and bindings by id and returns 409 on a duplicate id,
+name or binding client without writing anything. It never applies imported
+`[web]`, `[proxy]` or `[relay]` sections. An endpoint with empty credentials
+is refused with a 400 that names the endpoint, because a redacted export
+cannot be imported as is. Binding clients are checked against the M5
+allowlist.
+
+### 4.5 Errors
+
+Every error is `{ "error": "<code>", "message": "<human text>" }` with no
+credential, request URL with query, or raw provider error in the message.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `bad_request` | Invalid body, filter value, config or TOML |
+| 401 | `unauthorized` | No valid session |
+| 403 | `forbidden` | Refused action, or a foreign origin |
+| 404 | `not_found` | Unknown resource or API route |
+| 409 | `conflict` | Delete or import conflicts with existing state |
+| 429 | `rate_limited` | Login rate limit; carries `Retry-After` |
+| 500 | `internal` | A failure on the server side |
+
+### 4.6 M5 scope
+
+- The listeners and credentials view is read-only; editing and rotation are
+  M6 with the HTTPS/SOCKS5 listeners.
+- `/api/connections`, `/api/logs` and the logs tab are M6.
+- The end-to-end route test is M6.
+- The traffic card is reduced (see `docs/specs/SRS.md` FR-066 and FR-100).

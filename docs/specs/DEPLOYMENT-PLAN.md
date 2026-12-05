@@ -6,12 +6,12 @@ Scope: how proxy-pool is built and deployed today (M1-M4) and what release packa
 
 - `proxy-pool`: the single Rust binary, built from `proxy-pool-cli` (`crates/cli`).
 - `proxy-pool-cloudflare-tunnel`: the Worker in `workers/cloudflare-tunnel/`, deployed separately with wrangler.
-- Web UI bundle: Planned (M5), embedded in the binary so a release stays one file.
+- Web UI bundle: built by `crates/ui/build.sh` and embedded in the binary with `--features embedded-ui`, so a release stays one file.
 - Vercel fetch adapter: `workers/vercel-fetch/`, packaged and deployed by `proxy-pool deploy vercel`; fetch-only, with provider egress disabled.
 
 ## Build
 
-Requirements: Rust 1.88 or newer (workspace `rust-version`), edition 2024, and a Linux host for the Linux targets. The Worker needs Node 22 and `wrangler`; its tests need no npm install. The Dioxus CLI (`dx`) is needed only for the UI, Planned (M5).
+Requirements: Rust 1.88 or newer (workspace `rust-version`), edition 2024, and a Linux host for the Linux targets. The Worker needs Node 22 and `wrangler`; its tests need no npm install. The Dioxus CLI (`dx`) and the `wasm32-unknown-unknown` target are needed only to build the UI bundle.
 
 ```sh
 cargo build --release
@@ -73,7 +73,7 @@ proxy-pool check --config /etc/proxy-pool/config.toml
 
 `init` prints the web and proxy credentials once, in cleartext, and stores only password hashes. The file is written atomically (temp file plus rename) with mode 0600, and the parent directory is created 0700. `--force` overwrites an existing file, which regenerates credentials and drops any relay or pool settings in the old file, so back it up first.
 
-For a relay, edit the config (or use the UI, Planned M5):
+For a relay, edit the config (or use the console's deploy or endpoint dialog):
 
 ```toml
 [relay]

@@ -58,6 +58,23 @@ Rules: two neutrals plus one accent, plus status colors used only for status
 (antislop R-29). Status is never carried by color alone: every dot has a text
 label or an adjacent count.
 
+Derived tokens (M5, reconciled from `crates/ui/src/theme.css`). The raw
+palette above does not meet WCAG AA for small text in every theme, so four
+derived tokens carry text and boundaries while the raw status colors stay
+non-text only:
+
+| Token | Light | Dark | Use |
+| --- | --- | --- | --- |
+| `--muted-text` | `#63636b` | `#9c9ca6` | secondary text (5.95:1 light, 5.76:1 dark on `--card`) |
+| `--red-text` | `#b42323` | `#f28b82` | error text (6.55:1 light on `--card`) |
+| `--control-line` | `#85858d` | `#9c9ca6` | input and button boundaries (3.66:1 light, 5.76:1 dark: WCAG 1.4.11 non-text) |
+| `--on-accent` | `#ffffff` | `#1a1a1e` | text on an accent fill (6.29:1 light, 8.70:1 dark) |
+
+`--green` (3.62:1 on `--card` in light), `--amber`, and the raw `--red` and
+`--muted` are non-text only: status dots, borders and soft fills, each paired
+with a text label. Text uses `--fg`, `--muted-text`, `--red-text` or
+`--accent` (6.29:1 light, 7.85:1 dark on `--card`).
+
 ## Typography
 
 - UI text: system stack `-apple-system, "Segoe UI", system-ui, sans-serif`,
@@ -104,7 +121,8 @@ Every data view ships, and the plan's tests cover:
 ## Accessibility
 
 - WCAG AA contrast in both themes (antislop R-25), checked with the
-  antislop-human contrast checker.
+  antislop-human contrast checker. The M5 ratios are recorded in
+  `crates/ui/src/theme.css` and `docs/verification.md`.
 - Keyboard complete: tables, dialogs (Escape closes), menus (antislop R-32).
 - Focus ring: 2px `--accent` with 1px offset, never removed.
 - `prefers-reduced-motion` respected for every transition.

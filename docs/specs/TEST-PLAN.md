@@ -14,11 +14,12 @@ Tests assert behavior and bounded timeouts, never throughput or benchmark number
 
 ## What exists today
 
-The workspace has four members: `proxy-pool-core`, `proxy-pool-proxy`,
-`proxy-pool-transport` and `proxy-pool-cli` (`Cargo.toml`). The M4 fetch relay,
-both provider adapters and the Vercel deploy CLI have local suites; the web UI
-is Planned (M5). No suite proves provider fetch egress: production egress is
-disabled.
+The workspace has seven members: `proxy-pool-core`, `proxy-pool-proxy`,
+`proxy-pool-transport`, `proxy-pool-cli`, `proxy-pool-server`,
+`proxy-pool-ui` and `proxy-pool-deploy` (`Cargo.toml`). The M4 fetch relay,
+both provider adapters and the Vercel deploy CLI have local suites; the M5 web
+server and UI have local suites too. No suite proves provider fetch egress:
+production egress is disabled.
 
 ### core
 
@@ -81,7 +82,7 @@ The Cloudflare tunnel harness fakes the runtime and backs `connect()` with `node
 ## Planned tests by milestone
 
 - M4 (fetch relay and Vercel): locally covered by the suites above (fetch request shaping with `x-relay-target`/path, two-way header stripping, redirects not followed, inert SSRF refusal, Vercel fetch-only capability gating, CONNECT with no tunnel endpoint failing explicitly, admission-anchored deadlines and no replay). Remaining and not run: a reviewed provider connector enforcing connection-time public-address binding plus TLS identity, a live deployment/fetch check, and the manual rows in `docs/verification.md`.
-- M5 (UI): server functions and API via `tower::ServiceExt`, JWT login and rate limit, `dx build` in CI, browser smoke test of the bundle.
+- M5 (UI): delivered: the JSON API via `tower::ServiceExt`, JWT login and rate limit, UI unit tests for parsing, filters, forms and rendered-state guards, and `dx build`. The browser smoke test is still pending; its checklist is in `docs/verification.md`.
 - M6 (SOCKS5, HTTPS, traffic): SOCKS5 CONNECT and RFC 1929 auth, HTTPS listener with a test cert, traffic counters, log redaction and export.
 - M7 (packaging): the release binary runs `--version`, `init` and `check` from a clean directory; the systemd unit starts and stops.
 
@@ -135,6 +136,6 @@ Timing-sensitive suites are `forward.rs` (504 after a 1s connect timeout), `conn
 - M1 and M2 are met: config, auth, HTTP proxy, relay tunnel and the Worker have the suites above.
 - M3 is met: pool config and registry, all seven strategies, health, failover, fail-closed routing, per-endpoint concurrency and the shared setup budget are covered by the suites above.
 - M4 local: fetch relay and Vercel capability gating are covered by the Rust and Node suites above; provider egress acceptance remains open because production fetch is disabled.
-- M5: UI API tests, `dx build` and a browser smoke test pass.
+- M5: UI API tests, UI unit tests and `dx build` pass. The browser smoke test and the manual checklist in `docs/verification.md` remain open.
 - M6: SOCKS5, HTTPS and traffic detail covered.
 - M7: the packaged binary and systemd unit pass a clean-machine run; `docs/verification.md` rows are filled for real magpie and real Worker runs.

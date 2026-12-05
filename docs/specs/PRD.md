@@ -4,7 +4,7 @@
 | --- | --- |
 | Document | Product Requirement Document |
 | Product | proxy-pool |
-| Status | Describes implemented M1-M4 behavior and planned M5-M7 scope; provider fetch egress remains gated |
+| Status | Describes implemented M1-M5 behavior and planned M6-M7 scope; provider fetch egress remains gated |
 | Product spec | `docs/PLAN.md` (sections referenced per item) |
 | UI direction | `DESIGN.md` |
 
@@ -39,7 +39,7 @@ magpie's official binary is the intended proxy client. The browser UI is for adm
 | M2 Cloudflare tunnel | Worker template in `workers/cloudflare-tunnel`; WS tunnel; versioned handshake; CONNECT through one Worker | Implemented M2 |
 | M3 Pool core | Endpoints, pools, bindings; all seven strategies; health monitor; failover; per-endpoint concurrency; timeouts | Implemented M3 |
 | M4 Fetch relay and Vercel | `x-relay-target` / `x-relay-path` protocol; Vercel deploy; capability gating | Implemented locally M4; provider fetch egress disabled |
-| M5 Web UI | Dioxus setup; login and JWT; pools page with traffic card and registry; deploy, test, and manage dialogs; listeners and bindings pages; embedded bundle | Planned M5 |
+| M5 Web UI | Dioxus setup; login and JWT; pools page with traffic card and registry; deploy, test, and manage dialogs; listeners and bindings pages; embedded bundle | Implemented M5 (connections, logs, listener editing, byte-accurate traffic and the route test are M6) |
 | M6 SOCKS5, HTTPS, detail | SOCKS5 listener; HTTPS listener; traffic and log detail | Planned M6 |
 | M7 Packaging | Static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd unit | Planned M7 |
 
@@ -64,7 +64,7 @@ The config surface in schema 1 is `[web]`, `[proxy]`, `[relay]`, and the `[[endp
 - `--bind` overrides `[proxy] bind`.
 - Binds the HTTP proxy listener (default `127.0.0.1:3333`) and serves until Ctrl-C.
 - On shutdown, drains connections for up to 5 seconds, then aborts the rest.
-- The web UI (M5) and the SOCKS5 and HTTPS listeners (M6) are not started today, even when their config flags are set. Only the HTTP listener is served.
+- The SOCKS5 and HTTPS listeners (M6) are not started today, even when their config flags are set. The HTTP listener is served, and `run` also starts the web console on `[web].bind` unless `--no-web` is given.
 
 ### 4.3 check
 
@@ -115,13 +115,13 @@ The config surface in schema 1 is `[web]`, `[proxy]`, `[relay]`, and the `[[endp
 - No credential appears in `check` output or logs.
 - M3: a bound pool with no healthy endpoint fails closed with an explicit error, never direct.
 - M4: a Vercel endpoint is fetch only, and a CONNECT that needs a tunnel skips it. Local fetch dispatch is tested for approved HTTPS origins with an admission-anchored deadline and no replay. Provider fetch egress remains disabled, so a live provider request is not an acceptance result yet.
-- M5: login, pools, endpoints, listeners, and bindings are usable in a browser, each with empty, loading, and error states.
+- M5: login, pools, endpoints, listeners, bindings and settings are served by the console; the API and UI logic are covered by the Rust suites and `dx build`, with the browser checklist pending in `docs/verification.md`.
 - M6: SOCKS5 and HTTPS listeners pass the same auth and routing checks as HTTP.
 - M7: a release binary runs on Linux x86_64 and aarch64 and serves the UI from the single file.
 
 ## 7. Release plan
 
-Milestones ship in dependency order. M1-M3 are complete in the repository. M4 (fetch relay and Vercel) is implemented locally, with provider fetch egress still disabled by the safety gate; M5 (UI) depends on M3; M6 (listeners and detail views) depends on M3; M7 packages the result. Each milestone leaves a working binary with its tests green. No release dates are committed in this document; implementation plans live under `docs/superpowers/plans/`.
+Milestones ship in dependency order. M1-M5 are implemented. M4 (fetch relay and Vercel) has provider fetch egress still disabled by the safety gate; M5 (UI) shipped with the M6 deferrals recorded in `docs/specs/SRS.md`; M6 (listeners and detail views) depends on M3 and M5; M7 packages the result. Each milestone leaves a working binary with its tests green. No release dates are committed in this document; implementation plans live under `docs/superpowers/plans/`.
 
 ## 8. References
 

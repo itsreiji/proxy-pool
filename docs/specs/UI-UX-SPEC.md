@@ -1,10 +1,32 @@
 # UI/UX specification
 
-Status: Planned (M5). No UI code exists in the repository today: there is no
-`crates/ui` or `crates/server` in the workspace, and Dioxus is not a
-dependency. This document specifies the operator console for the M5
-implementation. It is grounded in DESIGN.md and docs/PLAN.md (sections 4.2, 6
-and 7).
+Status: Implemented M5 (`crates/ui` Dioxus web app, `crates/server` axum API),
+with the deviations recorded below. It is grounded in DESIGN.md and
+docs/PLAN.md (sections 4.2, 6 and 7).
+
+M5 delivered with these deviations from the target spec:
+
+- The API is plain JSON REST under `/api`, not Dioxus server functions; the
+  UI uses `gloo-net` (see `docs/specs/API-SPEC.md` section 4).
+- The listeners and credentials page is read-only: listener state,
+  credential presence and TLS presence (not file paths) are shown as text,
+  with a "changes apply after restart" note. Editing and rotation are M6.
+- Connections, logs and the endpoint detail logs tab are deferred to M6;
+  endpoint detail has overview and traffic tabs only.
+- Export and import use a read-only textarea, not a file picker.
+- The Cloudflare deploy dialog is deferred until a Cloudflare deploy client
+  exists; the Vercel deploy dialog and manual endpoint dialog are shipped.
+- The traffic card is the reduced card: overall totals plus per-endpoint
+  attempts, successes, failures, in-flight and latency. It has no per-route
+  or byte columns, no removed-endpoint rows and no dedicated Refresh control
+  (it refreshes after a mutation and through the error Retry). The busy and
+  error states are the shared loading and error blocks.
+- Bulk selection and sort controls are not in the UI (the server endpoints
+  exist); filters are search plus enabled.
+- The end-to-end route test is deferred to M6.
+- The shipped CSS has one 600px breakpoint and horizontally scrollable
+  tables; the sticky name column and 44px tap targets described below are
+  not shipped.
 
 ## Principles inherited from DESIGN.md
 
@@ -34,7 +56,7 @@ The six pages come from docs/PLAN.md section 7. The app is a Dioxus web app
 | --- | --- |
 | Login | Establish the operator session. |
 | Proxy pools (default) | See traffic and health, then manage endpoints and pools. |
-| Endpoints detail | Inspect one endpoint: overview, traffic, logs. |
+| Endpoints detail | Inspect one endpoint: overview and traffic (logs are M6). |
 | Listeners and credentials | Control where the proxy listens and who may use it. |
 | Bindings | Decide which pool each client or listener uses, in priority order. |
 | Settings | Theme, log level, export/import, about/version. |
@@ -49,26 +71,29 @@ traffic card, registry table, dialogs.
 
 ### Traffic card
 
-- Rows (PLAN 6.1.1): overall, pool subtotal, direct (not through a pool),
-  each endpoint, removed endpoints by id.
-- Columns (PLAN 6.1.2): route, submitted upload, read download, attempts,
-  known uploads/attempts, complete downloads/attempts, send failures,
-  cancelled downloads, download errors.
-- Totals are since start and reset on restart. Unknown-length bodies count as
-  attempts without bytes. Health tests are not counted (PLAN 6.1.3).
-- One Refresh button, no timer. The button shows a busy state while the
-  request runs, and a failed refresh shows the error with a retry
-  (PLAN 6.1.4).
+M5 ships the reduced card; PLAN 6.1.1, 6.1.2 and 6.1.4 are M6.
+
+- Rows: overall totals plus one line per endpoint (M5). Pool subtotal,
+  direct and removed endpoints by id are M6.
+- Columns: attempts, successes, failures, in-flight and mean latency (M5).
+  The byte and upload/download columns are M6 and are never invented.
+- Totals are since start and reset on restart. Health tests are not counted
+  (PLAN 6.1.3).
+- There is no timer and no dedicated Refresh button in M5: the card reloads
+  after a mutation, and a failed load shows the error with Retry
+  (PLAN 6.1.4 is partially met).
 
 ### Registry table
 
 - Columns (PLAN 6.2.1): name, kind, endpoint, status, health, usage, actions.
 - Row detail (PLAN 6.2.2): endpoint line truncated with a title tooltip,
   health badge, latency, attempts, success rate, in-flight.
-- Filters and sort (PLAN 6.2.3): `q`, kind, enabled, health, sort, order.
-  Filters are segmented pills plus a search input.
-- Actions (PLAN 6.2.4): test, edit, delete, enable/disable, and bulk
-  enable/disable/test.
+- Filters and sort (PLAN 6.2.3): the server supports `q`, kind, enabled,
+  health, sort and order. The M5 UI ships the enabled segmented pills and the
+  search input; kind, health and sort controls are not in the UI.
+- Actions (PLAN 6.2.4): the M5 UI offers test, edit and delete per row. The
+  enable/disable and bulk enable/disable/test actions exist only in the server
+  API (`POST /api/endpoints/bulk`), not in the UI.
 - Delete is refused while a pool member or binding uses the endpoint, and the
   dialog states the reason (PLAN 6.9.1). Deleting a pool is refused while a
   binding uses it (PLAN 6.9.2).
@@ -81,18 +106,18 @@ Our version of the magpie menu (PLAN 6.3.2): Cloudflare, Vercel, Existing,
 Pool group, Manual endpoint. A saved-proxy entry does not exist here because
 the listener is the local proxy.
 
+M5 ships Vercel deploy, manual endpoint create/edit, pool create/edit and
+binding edit. The Cloudflare tile is deferred with the rest of its dialog
+until a Cloudflare deploy client exists.
+
 ### Dialogs
 
-- Deploy Cloudflare (PLAN 6.4): Account ID, API token (used once, never
-  stored), Worker name. Hint: create the token under My Profile, API Tokens,
-  Custom Token, Account, Workers Scripts, Edit. Callout: deploying creates a
-  remote service that may incur charges, and the relay host handles request
-  content. Optional relay username/password. On success: endpoint URL shown,
-  pool created, health check run.
-- Deploy Vercel (PLAN 6.5): access token and project name. The token is never
-  stored, an existing project is reused, the env var is upserted, and SSO
-  protection is disabled because a protected deployment answers 302. The
-  dialog and the resulting row carry the fetch-only badge.
+- Deploy Cloudflare (PLAN 6.4): deferred to M6; no Cloudflare deploy client
+  exists. The dialog is not rendered, so there is no dead control.
+- Deploy Vercel (PLAN 6.5): project name, approved origins and access token.
+  The token is used once and never stored, an existing project is reused, and
+  the resulting row carries the fetch-only badge. The dialog renders a
+  deploy result with the endpoint id, name, URL and whether it was updated.
 - Add existing relay or manual endpoint (PLAN 6.6): endpoint (HTTPS URL),
   relay type, allowed origins, token or user/pass. Validation: HTTPS, no
   credentials, query or fragment, public DNS hostname, token of at least 32
@@ -104,17 +129,18 @@ the listener is the local proxy.
   shows "saved; blank keeps it".
 - Test (PLAN 6.8): endpoint health is an authenticated HEAD expecting 204,
   with latency and error text. A pool test is a bounded fan-out over enabled
-  members with a per-member outcome. A route test opens a tunnel through the
-  selected endpoint to a known HTTPS target and reports the status.
+  members with a per-member outcome. The route test (a tunnel through the
+  selected endpoint to a known HTTPS target) is deferred to M6; M5 renders no
+  control for it.
 
 ## Component inventory
 
 | Component | Use and states |
 | --- | --- |
-| Table | Registry, traffic, members, active connections. Hover `--pill`, selected `--accent-soft`, 36px minimum row height. |
-| Traffic card | Metrics grid with a header, Refresh action, busy and error states. |
+| Table | Registry, pools, bindings, members and traffic endpoints. Hover `--pill`, selected `--accent-soft`, 36px minimum row height. Active connections are M6. |
+| Traffic card | Metrics grid with a header, snapshot time and the shared loading and error states. No Refresh action in M5. |
 | Status dot with text label | Health: Unknown, Healthy, Dead. Always a dot plus a word or adjacent count, never color alone. |
-| Pill filters | Segmented kind, enabled and health filters. The selected pill uses `--accent-soft` and stays readable in both themes. |
+| Pill filters | Segmented enabled filter plus a search input (M5). The selected pill uses `--accent-soft` and stays readable in both themes. |
 | Dialog | Deploy, add, edit, test, delete. 10px radius, shadow only here (elevation is meaningful only for overlays). |
 | Form field with inline error | 11px label above the field, full-width input, `--red` error text below, tied to the field. |
 | Badge | Fetch only (Vercel), plus soft badges for kind and status. |
@@ -128,9 +154,9 @@ the listener is the local proxy.
 - Dialogs: Escape closes non-destructive dialogs. A destructive confirmation can be cancelled with Escape or Cancel, but never runs from a backdrop click.
 - Destructive confirmations state the consequence and repeat the verb on the confirm button: "Delete pool `default`? Bindings that use it stop routing." with buttons Cancel and Delete pool. Never OK/Yes.
 - Busy actions keep their label and add a busy word ("Testing..."), stay disabled until the request settles, and report the outcome in place.
-- Keyboard flow: Tab follows reading order; filters, table row actions and dialog controls are all real focusable elements. A focused table row opens with Enter and its action menu with Space. Bulk selection uses checkboxes with a tri-state header box.
-- Focus management: opening a dialog focuses its first field; closing returns focus to the trigger; a route change focuses the page h1; a failed submit focuses the first invalid field. The dialog traps focus while open and is labelled by its title.
-- Errors are announced through a polite live region. Traffic counters are polite too, but announced on Refresh, not on every tick.
+- Keyboard flow: Tab follows reading order; filters, table row actions and dialog controls are all real focusable elements. Bulk selection (the tri-state header checkbox) is not shipped in M5; the server bulk endpoint exists.
+- Focus management: opening a dialog moves focus into it, Tab and Shift+Tab are trapped, and closing returns focus to the trigger. A failed submit shows inline errors tied to their fields. Focus-on-route-change is not implemented.
+- Errors use the alert role. The traffic counters update on load and after a mutation, not on a tick.
 
 ## Accessibility
 
@@ -139,7 +165,7 @@ the listener is the local proxy.
 - Focus ring: 2px `--accent` with 1px offset, never removed.
 - `prefers-reduced-motion` is respected for every transition.
 - Status is never carried by color alone: dots have text labels or adjacent counts.
-- Dialogs use `role="dialog"`, `aria-modal="true"` and `aria-labelledby`. Form errors use `aria-invalid` and `aria-describedby`.
+- Dialogs use `role="dialog"`, `aria-modal="true"` and an `aria-label` from the dialog title. Form errors are tied to their field by `aria-describedby` (`{html_for}-error`).
 
 ## Copy rules
 
@@ -169,12 +195,12 @@ From DESIGN.md: no gradient hero, no glassmorphism, no glow, no bento grid, no d
 | --- | --- | --- | --- | --- |
 | Login | n/a | Submit busy | "Sign in failed. Check the username and password." | Submit disabled until both fields are filled |
 | Proxy pools | "No pools yet. Deploy a relay or add an endpoint." | Skeleton traffic rows and table rows | Message, Retry, and the failing endpoint | Fetch-only rows marked; actions disabled while a test runs |
-| Endpoints detail | "No traffic recorded yet." | Skeleton cards per tab | Tab-scoped message and Retry | Route test disabled for fetch-only endpoints, with the reason |
-| Listeners and credentials | n/a, defaults are shown | Skeleton form | "Config could not be loaded." and Retry | HTTPS toggle disabled until cert and key paths are set |
+| Endpoints detail | "No traffic recorded yet." | Skeleton cards per tab | Tab-scoped message and Retry | The route test is M6 and has no control |
+| Listeners and credentials | n/a, the summary is a singleton | Skeleton block | Message and Retry | Read-only: listener state, credential presence and TLS presence as text |
 | Bindings | "No bindings yet. Bind a pool to a listener." | Skeleton table | Message and Retry | Legacy fallback disabled when no fallback pool is bound |
-| Settings | n/a | Skeleton form | Message and Retry | Import disabled until a file is chosen |
+| Settings | n/a | Skeleton block | Message and Retry | Import disabled while the pasted TOML is empty or an import is running |
 
 ## Assumptions for M5
 
 - Breakpoints (960px, 640px), the 44px touch target and the sticky name column are spec decisions, not values from DESIGN.md or docs/PLAN.md.
-- Exact route paths are decided with `dioxus-router` in M5; the page names above follow docs/PLAN.md section 7.
+- The M5 routes are `/login`, `/`, `/endpoints/:id`, `/listeners`, `/bindings` and `/settings` (`crates/ui/src/app.rs`); the page names above follow docs/PLAN.md section 7.

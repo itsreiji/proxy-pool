@@ -1,6 +1,6 @@
 # Database design document (DDD)
 
-Status: schema 1 implemented (M1-M4); remaining entities planned (M5-M7).
+Status: schema 1 implemented (M1-M5); remaining entities planned (M6-M7).
 
 ## There is no database
 

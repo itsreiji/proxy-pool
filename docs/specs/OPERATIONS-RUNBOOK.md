@@ -1,6 +1,6 @@
 # Operations runbook
 
-Day-2 operations for the person running proxy-pool. Today (M1-M4) it is an HTTP proxy with an optional Cloudflare WS tunnel, a pool of relay endpoints, an explicit HTTPS fetch relay (provider egress disabled) and a mock-tested `deploy vercel` command. The web UI (M5), SOCKS5 and HTTPS listeners (M6) and traffic inspection (M6) are Planned where noted.
+Day-2 operations for the person running proxy-pool. Today (M1-M5) it is an HTTP proxy with an optional Cloudflare WS tunnel, a pool of relay endpoints, an explicit HTTPS fetch relay (provider egress disabled), a mock-tested `deploy vercel` command and a local web console. SOCKS5 and HTTPS listeners (M6) and traffic inspection (M6) are Planned where noted.
 
 ## Start, stop, restart
 
@@ -35,7 +35,7 @@ relay: <host>:<port> (tunnel)     # or "relay: disabled"
 Read it as: the config parsed; which listeners the config enables; how many pool endpoints, pools and bindings exist; the bind addresses; whether a relay is configured (host only, never the token).
 
 - The three pool counts come from `[[endpoints]]`, `[[pools]]` and `[[bindings]]`. `pools: 0` disables the pool path, so CONNECT uses `[relay]` or direct TCP. With pools configured, a missing or unusable binding fails closed with 502 `no usable pool for this client` unless the binding sets `allow_legacy_fallback`, which routes to `[relay]` or direct. `pool endpoints: 0` can coexist with `pools: 1`: the pool exists but has no members.
-- `web bind` is printed, but no web listener runs yet; the web UI is Planned (M5).
+- `web bind` is the console address. `run` serves the web console there unless `--no-web` is given.
 - `https` and `socks5` lines appear when enabled in config, but `run` starts only the HTTP listener; those listeners are Planned (M6).
 - A `proxy-pool status` command is listed in `docs/PLAN.md` but is not implemented.
 
@@ -79,11 +79,11 @@ Back up the config first: it holds the hashes and relay secrets, and there is no
 
 Proxy credentials (Basic auth on the proxy listener):
 
-- There is no rotation command today and no web UI yet (M5). The supported path today is `proxy-pool init --force` (regenerates the whole file, including new proxy and web credentials and JWT secret) followed by re-adding relay settings, or editing `[proxy] password_hash` with a hash you generate with the project's `hash_password` (no CLI helper exists yet).
+- There is no rotation command today and the console's listeners and credentials page is read-only (M5). The supported path today is `proxy-pool init --force` (regenerates the whole file, including new proxy and web credentials and JWT secret) followed by re-adding relay settings, or editing `[proxy] password_hash` with a hash you generate with the project's `hash_password` (no CLI helper exists yet).
 - Update magpie (or any client) with the new proxy user and password at the same time.
 - Restart afterwards.
 
-Web credentials (`[web] password_hash`, `jwt_secret`): the web server is Planned (M5). Rotating `jwt_secret` invalidates every issued JWT once the UI exists.
+Web credentials (`[web] password_hash`, `jwt_secret`): rotate them by editing the config and restarting. Rotating `jwt_secret` invalidates every issued JWT.
 
 Relay credentials:
 

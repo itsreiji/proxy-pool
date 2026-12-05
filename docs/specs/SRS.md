@@ -4,7 +4,7 @@
 | --- | --- |
 | Document | Software Requirement Specification |
 | Product | proxy-pool |
-| Status | Baseline for M1-M4 behavior and planned M5-M7 scope; production provider fetch egress remains gated |
+| Status | Baseline for M1-M5 behavior and planned M6-M7 scope; production provider fetch egress remains gated |
 | Sources | `docs/PLAN.md`, `docs/relay.md`, `DESIGN.md`, `AGENTS.md` |
 
 ## 1. Purpose and conventions
@@ -66,22 +66,22 @@ This document states functional requirements (FR-xxx) and non-functional require
 | FR-048 | Monitor health with an immediate pass then an interval with backoff; statuses are unknown, healthy, dead; health never flips enabled. | must | implemented | test (`backoff_doubles_until_it_caps`, `probes_each_endpoint_immediately_with_interval_and_backoff`) |
 | FR-049 | Cap concurrency per endpoint (default 32). | must | implemented | test (`max_concurrent_serializes_tunnels`) |
 | FR-050 | Keep a target host or client session on one endpoint for the sticky window. | should | implemented | test (`sticky_keeps_a_target_for_the_window_and_expires`, `session_is_stable_per_client_and_independent_across_clients`) |
-| FR-051 | Create Vercel endpoints as fetch only, label them in the UI (M5), and skip them for CONNECT. | must | implemented M4 (creation and CONNECT skip); UI label planned M5 | test (`vercel_only_pool_is_rejected`, `reuses_an_existing_project_and_registers_a_verified_endpoint`) |
+| FR-051 | Create Vercel endpoints as fetch only, label them in the UI (M5), and skip them for CONNECT. | must | implemented M4 (creation and CONNECT skip); the M5 UI shows the fetch-only badge | test (`vercel_only_pool_is_rejected`, `reuses_an_existing_project_and_registers_a_verified_endpoint`) |
 
 ## 5. Web UI and auth (PLAN sections 6, 7, `DESIGN.md`)
 
 | ID | Requirement | Priority | Status | Verification |
 | --- | --- | --- | --- | --- |
-| FR-060 | Serve the web UI on `[web] bind` (default 127.0.0.1:8787) from a Dioxus client-side-rendered bundle embedded in the binary. | must | planned M5 | test, manual check |
-| FR-061 | Authenticate with Argon2id and issue an HS256 JWT in an HttpOnly, SameSite=Strict cookie with `jwt_ttl_minutes` (default 720); support logout and rate-limit failures. | must | planned M5 | test |
-| FR-062 | Provide routes for login, proxy pools (default), endpoints detail, listeners and credentials, bindings, and settings. | must | planned M5 | manual check |
-| FR-063 | Registry table: name, kind, endpoint, status, health, usage, actions; filters q, kind, enabled, health, sort, order; row detail; bulk actions; refuse delete while referenced. | must | planned M5 | test |
-| FR-064 | Deploy dialogs for Cloudflare and Vercel that use tokens once and never store them, plus a manual endpoint dialog with HTTPS and credential validation. | must | planned M5 | manual check |
-| FR-065 | Provide endpoint health test, bounded pool test, and end-to-end route test. | should | planned M5 | test |
-| FR-066 | Traffic card with per-route counters, a manual refresh, and busy and error states; totals reset on restart and exclude health tests. | must | planned M5 | test |
-| FR-067 | Every data view has empty, loading, and error states. | must | planned M5 | manual check |
-| FR-068 | Meet DESIGN.md: magpie-like tables, light and dark themes, WCAG AA contrast, and full keyboard use. | must | planned M5 | manual check |
-| FR-069 | Keep web login credentials separate from proxy credentials. | must | planned M5 | test |
+| FR-060 | Serve the web UI on `[web] bind` (default 127.0.0.1:8787) from a Dioxus client-side-rendered bundle embedded in the binary. | must | implemented M5 (embedding behind the `embedded-ui` feature) | test (`root_serves_the_ui_entry_point`, `unknown_non_api_path_serves_the_ui_entry_point`, `web_server_binds_loopback_and_serves_healthz`, `serve_starts_the_web_server_by_default`, `web_bind_is_respected`), manual check (embedded bundle in a browser) |
+| FR-061 | Authenticate with Argon2id and issue an HS256 JWT in an HttpOnly, SameSite=Strict cookie with `jwt_ttl_minutes` (default 720); support logout and rate-limit failures. | must | implemented M5 | test (`login_sets_httponly_samesite_cookie`, `the_cookie_is_httponly_strict_and_scoped`, `wrong_password_is_401_without_detail`, `five_failures_then_429_with_retry_after`, `expired_and_tampered_jwt_are_401`, `logout_clears_the_cookie`) |
+| FR-062 | Provide routes for login, proxy pools (default), endpoints detail, listeners and credentials, bindings, and settings. | must | implemented M5; browser route check pending | manual check (`docs/verification.md`; routes `/login`, `/`, `/endpoints/:id`, `/listeners`, `/bindings`, `/settings` in `crates/ui/src/app.rs`) |
+| FR-063 | Registry table: name, kind, endpoint, status, health, usage, actions; filters q, kind, enabled, health, sort, order; row detail; bulk actions; refuse delete while referenced. | must | partial M5: the server implements every filter and the bulk endpoint, and the UI ships search, the enabled filter, row detail and row actions; the UI exposes no bulk selection or sort controls | test (`list_filters_and_never_returns_secrets`, `delete_is_409_while_a_pool_or_binding_uses_it`, `bulk_enable_disable`, `the_endpoint_filter_matches_text_and_status`) |
+| FR-064 | Deploy dialogs for Cloudflare and Vercel that use tokens once and never store them, plus a manual endpoint dialog with HTTPS and credential validation. | must | amended M5: Vercel deploy and manual endpoint dialogs implemented; the Cloudflare dialog is deferred until a Cloudflare deploy client exists | test (`deploy_uses_the_token_once_and_never_returns_it`, `create_validates_like_the_cli`, `endpoint_form_rejects_a_non_https_url_before_submit`), manual check (Vercel token path) |
+| FR-065 | Provide endpoint health test, bounded pool test, and end-to-end route test. | should | implemented M5 for endpoint and pool tests; the end-to-end route test is planned M6 (needs a tunnel-capable target) | test (`endpoint_test_reports_without_touching_health`, `pool_test_reports_each_member_without_touching_health`, `bulk_test_reports_missing_and_still_probes_the_rest`) |
+| FR-066 | Traffic card with per-route counters, a manual refresh, and busy and error states; totals reset on restart and exclude health tests. | must | partial M5 (reduced card): totals plus per-endpoint attempts, successes, failures, in-flight and latency from `/api/overview`; per-route rows, byte columns and a dedicated Refresh control are planned M6. Totals are in-memory and reset on restart; manual tests never write them | test (`overview_totals_match_stats`, `endpoint_test_reports_without_touching_health`), manual check (card busy and error states) |
+| FR-067 | Every data view has empty, loading, and error states. | must | implemented M5; browser states check pending | manual check (`docs/verification.md`; singleton views such as listeners and settings have loading and error only, as documented in `crates/ui/src/pages/listeners.rs`) |
+| FR-068 | Meet DESIGN.md: magpie-like tables, light and dark themes, WCAG AA contrast, and full keyboard use. | must | implemented M5; contrast passes the computed ratios (`theme.css`); keyboard and theme checks in a browser are pending | manual check (`docs/verification.md`; dialogs handle Escape and trap focus, tabs follow the ARIA pattern) |
+| FR-069 | Keep web login credentials separate from proxy credentials. | must | implemented M5 | test (`api_requires_session_when_password_is_set`, `login_sets_httponly_samesite_cookie`), inspection (web auth reads only `[web]`; proxy auth reads only `[proxy]`) |
 
 ## 6. Configuration and storage (PLAN section 4.3)
 
@@ -93,8 +93,8 @@ This document states functional requirements (FR-xxx) and non-functional require
 | FR-073 | Write atomically (temp file plus rename) with 0600 on the file and 0700 on the directory; warn when a loaded file is more permissive. | must | implemented | test |
 | FR-074 | Reject unsupported schema versions with the found and expected values. | must | implemented | test |
 | FR-075 | Validate listeners, usernames, TLS cert and key, timeouts, connection caps, and relay fields. | must | implemented | test |
-| FR-076 | Expose relay and login secrets as write-only API fields (`hasToken`, `hasPass`). | must | planned M5 | test |
-| FR-077 | Export and import config with secrets excluded unless explicitly included. | should | planned M5 | test |
+| FR-076 | Expose relay and login secrets as write-only API fields (`hasToken`, `hasPass`). | must | implemented M5 | test (`response_has_no_token_or_pass`, `list_filters_and_never_returns_secrets`, `settings_never_returns_secrets`, `endpoint_summary_never_carries_secrets`) |
+| FR-077 | Export and import config with secrets excluded unless explicitly included. | should | implemented M5 (secrets require both `?secrets=true` and `X-Export-Secrets: confirm`) | test (`export_excludes_secrets_by_default`, `export_secrets_require_both_the_query_and_the_header`, `import_merges_by_id_and_409_on_conflict_without_partial_write`) |
 | FR-078 | Migrate older schema files to the current schema. | should | planned | test |
 
 ## 7. Security (PLAN section 9)
@@ -103,11 +103,11 @@ This document states functional requirements (FR-xxx) and non-functional require
 | --- | --- | --- | --- | --- |
 | FR-080 | Bind loopback by default and refuse a non-loopback listener without credentials. | must | implemented | test |
 | FR-081 | Hash proxy and web passwords with Argon2id, compare the proxy username in constant time, and verify the proxy password with Argon2id. | must | implemented | test |
-| FR-082 | Generate the JWT secret on first run, store it 0600, use a short TTL, and keep the cookie HttpOnly. | must | planned M5 | test |
+| FR-082 | Generate the JWT secret on first run, store it 0600, use a short TTL, and keep the cookie HttpOnly. | must | implemented M5 (TTL defaults to 720 minutes) | test (`missing_jwt_secret_is_generated_and_persisted`, `startup_fails_when_the_jwt_secret_cannot_be_persisted`, `login_sets_httponly_samesite_cookie`, `saved_config_is_0600`) |
 | FR-083 | Never log relay credentials. | must | implemented | test |
 | FR-084 | On the Worker: authenticate before the upgrade, enforce SSRF guards, and never echo credentials. | must | implemented | inspection, manual check |
 | FR-085 | Never operate the Worker as an open relay. | must | implemented | manual check |
-| FR-086 | Rate-limit web login and proxy auth failures. | should | planned | test |
+| FR-086 | Rate-limit web login and proxy auth failures. | should | partial: web login is rate-limited (five failures per minute, then 429); proxy auth failures are not limited yet | test (`five_failures_then_429_with_retry_after`) |
 | FR-087 | Serve the HTTPS listener from user-provided cert and key, and document that a public bind belongs behind TLS. | must | planned M6 | inspection |
 | FR-088 | Contain no unsafe Rust. | must | implemented | inspection |
 | FR-089 | Strip forwarding and relay headers on the fetch relay path. | must | implemented | test (`strips both directions and preserves origin credentials, status and redirects`, `basic_auth_is_injected_without_forwarding_caller_credentials`) |
@@ -127,8 +127,8 @@ This document states functional requirements (FR-xxx) and non-functional require
 
 | ID | Requirement | Priority | Status | Verification |
 | --- | --- | --- | --- | --- |
-| FR-100 | Count traffic per route: overall, pool subtotal, direct, each endpoint, and removed endpoints by id, with the columns in PLAN section 6.1.2. | must | planned M5 | test |
-| FR-101 | Count unknown-length bodies as attempts without bytes, exclude health tests, reset on restart, and optionally persist daily totals (open decision). | should | planned M5 | test |
+| FR-100 | Count traffic per route: overall, pool subtotal, direct, each endpoint, and removed endpoints by id, with the columns in PLAN section 6.1.2. | must | partial M5 (reduced card: overall totals and each endpoint's attempts, successes, failures, in-flight and latency); per-route rows, byte columns and removed endpoints are planned M6 | test (`overview_totals_match_stats`) |
+| FR-101 | Count unknown-length bodies as attempts without bytes, exclude health tests, reset on restart, and optionally persist daily totals (open decision). | should | planned M6 (byte-accurate accounting and persistence; M5 counters are in memory and exclude manual tests) | test |
 | FR-102 | Show active connections: client, target, pool, endpoint, bytes up and down, duration. | should | planned M6 | test |
 | FR-103 | Provide a log view with level filter, redacted secrets, and text download. | should | planned M6 | test |
 | FR-104 | Log byte counts when a tunnel closes. | should | implemented | manual check |
@@ -145,11 +145,11 @@ This document states functional requirements (FR-xxx) and non-functional require
 | NFR-006 | Rust 2024, no unsafe, and fmt, clippy with -D warnings, and tests green. | must | implemented | inspection |
 | NFR-007 | Static Linux binaries for x86_64 and aarch64. | must | planned M7 | manual check |
 | NFR-008 | Config migrations keep older schema files loadable. | should | planned | test |
-| NFR-009 | WCAG AA contrast in both themes and complete keyboard operation. | must | planned M5 | manual check |
-| NFR-010 | One binary with the embedded UI. | should | planned M5 | inspection |
+| NFR-009 | WCAG AA contrast in both themes and complete keyboard operation. | must | implemented M5 in source (computed contrast passes); browser check pending | manual check |
+| NFR-010 | One binary with the embedded UI. | should | implemented M5 behind the `embedded-ui` feature | inspection |
 | NFR-011 | Structured logs with levels and secret redaction. | should | implemented | inspection |
 | NFR-012 | README, PLAN, relay, and verification docs stay current with shipped behavior (M3 reconciled the PLAN status line and the README plan links; M4 reconciles the fetch, pool, Vercel and verification docs; later milestones update theirs as they ship). | should | planned | inspection |
-| NFR-013 | No secret appears in API reads. | must | planned M5 | test |
+| NFR-013 | No secret appears in API reads. | must | implemented M5 | test (`response_has_no_token_or_pass`, `settings_never_returns_secrets`, `endpoint_summary_never_carries_secrets`) |
 | NFR-014 | Ship a systemd unit example. | should | planned M7 | inspection |
 
 ## 11. Traceability and evidence

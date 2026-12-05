@@ -7,10 +7,11 @@ Vercel relays, and ships a web UI on Linux.
 The design is derived from magpie's proxy-pools subsystem. This repository is
 independent: magpie is a reference, not a dependency.
 
-Status: M1-M3 are implemented and tested. M4 (fetch relay, Vercel deployment,
-fetch dispatch) is implemented locally, but production fetch egress stays
-disabled until a provider connector passes the connection-time safety gate.
-M5-M7 are planned.
+Status: M1-M4 are implemented. Production fetch egress stays disabled until a
+provider connector passes the connection-time safety gate. M5 (web console:
+login, pools, endpoints, bindings, listeners, settings, export/import) is
+implemented with the M6 deferrals recorded in `docs/specs/SRS.md`. M6-M7 are
+planned.
 
 ## Build prerequisites
 
@@ -34,4 +35,5 @@ serves a built-in "UI not built" notice instead.
   - [Cloudflare tunnel (M2)](docs/superpowers/plans/2026-12-04-m2-cloudflare-tunnel.md)
   - [Pool core (M3)](docs/superpowers/plans/2026-12-04-m3-pool-core.md)
   - [Fetch relay (M4)](docs/superpowers/plans/2026-12-04-m4-fetch-relay.md)
+  - [Web UI (M5)](docs/superpowers/plans/2026-12-05-m5-web-ui.md)
 - License: MIT OR Apache-2.0

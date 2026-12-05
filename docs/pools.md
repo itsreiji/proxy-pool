@@ -223,5 +223,5 @@ Fetch:
 - The legacy direct forwarder still forwards plain HTTP and accepts an `https`
   URI without adding TLS.
 - A Vercel endpoint is fetch-only and has no tunnel route. The fetch-only UI
-  badge and pool management UI are M5.
+  badge and pool management UI are in the M5 console.
 - Health `204` proves reachability and credentials, not egress safety.

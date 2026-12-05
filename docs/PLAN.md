@@ -1,6 +1,6 @@
 # proxy-pool - concrete implementation plan
 
-Status: M1-M3 implemented and tested (foundation, Cloudflare tunnel, pool core); M4 implemented locally (fetch relay, Vercel deploy, fetch dispatch) with provider fetch egress still disabled by the safety gate; M5-M7 planned.
+Status: M1-M4 implemented (foundation, Cloudflare tunnel, pool core, fetch relay and Vercel deploy) with provider fetch egress still disabled by the safety gate; M5 (web UI) implemented with the M6 deferrals recorded in `docs/specs/SRS.md`; M6-M7 planned.
 
 ## 1. Goal
 
@@ -304,8 +304,8 @@ From `internal/gui/assets/pools.js`, `internal/gui/proxy_pools.go` and
 - Pages:
   1. Login.
   2. Proxy pools (default): traffic card + registry table (section 6).
-  3. Endpoints detail (tabs: overview, traffic, logs).
-  4. Listeners & credentials: proxy bind, HTTP/HTTPS/SOCKS5 toggles, proxy user/pass, web user/pass, TLS cert/key paths.
+  3. Endpoints detail (M5 tabs: overview, traffic; logs are M6).
+  4. Listeners & credentials (read-only in M5: proxy bind, HTTP/HTTPS/SOCKS5 state, proxy user, web user, credential presence, TLS presence). Editing and rotation are M6.
   5. Bindings: client/listener -> ordered pools, legacy fallback toggle.
   6. Settings: theme, log level, export/import, about/version.
 - UI framework: Dioxus (web, client-side rendering), routes with `dioxus-router`; see 4.2.
@@ -323,10 +323,10 @@ proxy-pool status         # endpoint health summary
 proxy-pool import <file>  # import endpoints/pools
 ```
 
-Implemented today: `init`, `run`, `check` and `deploy vercel`. The other
-commands in this list are planned. The global flags `--no-web`, `--log-level`
-and `--json` are also planned; `--config` and `--bind` exist, and the deploy
-command has its own flags (`--project`, repeatable `--origin`,
+Implemented today: `init`, `run` (with `--no-web`), `check` and
+`deploy vercel`. The other commands in this list are planned. The global flags
+`--log-level` and `--json` are also planned; `--config` and `--bind` exist, and
+the deploy command has its own flags (`--project`, repeatable `--origin`,
 `--endpoint-name`, `--token-stdin`).
 
 Global flags in the design: `--config <path>`, `--bind`, `--no-web`, `--log-level`, `--json`.
@@ -365,7 +365,7 @@ Global flags in the design: `--config <path>`, `--bind`, `--no-web`, `--log-leve
 2. **M2 - Cloudflare tunnel**: Worker WS template, `connect()`, handshake, WsTunnel transport, end-to-end CONNECT through one Worker.
 3. **M3 - Pool core**: endpoints, pools, bindings, strategies, health monitor, failover, concurrency, timeouts.
 4. **M4 - Fetch relay + Vercel**: fetch protocol, Vercel deploy, capability gating. Implemented locally; provider fetch egress remains disabled by the safety gate.
-5. **M5 - Web UI (Dioxus)**: `dx` setup, login/JWT route, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages, embedded bundle in the binary.
+5. **M5 - Web UI (Dioxus)**: `dx` setup, login/JWT route, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages, embedded bundle in the binary. Implemented; connections, logs, listener editing, byte-accurate traffic and the route test are M6.
 6. **M6 - SOCKS5 + HTTPS listener + traffic/log detail**.
 7. **M7 - Packaging**: static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd.
 

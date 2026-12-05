@@ -8,19 +8,20 @@
 //! deployment succeeded.
 
 use std::{
-    fmt,
     future::Future,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use axum::{Json, Router, extract::State, routing::post};
-use proxy_pool_core::config::{Capability, Config, EndpointAuth, EndpointKind};
-use proxy_pool_deploy::{
-    DeployError, DeployReport, DeployRequest, HealthProbe, Secret, VercelApi, deploy_vercel,
-    vercel::transport::HttpsTransport,
+use proxy_pool_core::{
+    api::{DeployVercelRequest, DeployVercelResponse},
+    config::{Capability, Config, EndpointKind},
 };
-use serde::{Deserialize, Serialize};
+use proxy_pool_deploy::{
+    DeployError, DeployReport, DeployRequest, RelayHealthProbe, Secret, VercelApi, deploy_vercel,
+    registration::default_endpoint_name, vercel::transport::HttpsTransport,
+};
 use tempfile::TempDir;
 
 use crate::{ApiError, AppState, extract::ApiJson};
@@ -60,30 +61,10 @@ impl VercelDeployer for ProductionDeploy {
         token: Secret,
     ) -> Result<DeployReport, DeployError> {
         let mut provider = VercelApi::new(HttpsTransport::new(PROVIDER_TIMEOUT), token);
-        let mut health = RelayProbe {
+        let mut health = RelayHealthProbe {
             timeout: HEALTH_TIMEOUT,
         };
         deploy_vercel(&mut provider, &mut health, config_path, request).await
-    }
-}
-
-/// A [`HealthProbe`] over [`proxy_pool_transport::health::probe_health`].
-struct RelayProbe {
-    timeout: Duration,
-}
-
-impl HealthProbe for RelayProbe {
-    async fn probe(&mut self, origin: &str, auth: &EndpointAuth) -> Result<u16, DeployError> {
-        // The endpoint credential must never be sent over cleartext; the
-        // deployment URL is already validated as HTTPS, and this keeps the
-        // probe safe even if that ever changes.
-        let url = url::Url::parse(origin).map_err(|_| DeployError::Provider)?;
-        if url.scheme() != "https" {
-            return Err(DeployError::Provider);
-        }
-        proxy_pool_transport::health::probe_health(origin, auth, self.timeout)
-            .await
-            .map_err(|_| DeployError::Provider)
     }
 }
 
@@ -104,38 +85,6 @@ pub(crate) fn router_with<V: VercelDeployer>(deployer: V) -> Router<AppState> {
     )
 }
 
-/// The body of `POST /api/deploy/vercel`.
-///
-/// The provider token is a write-only secret: [`fmt::Debug`] redacts it.
-#[derive(Deserialize)]
-struct DeployVercelRequest {
-    project: String,
-    origins: Vec<String>,
-    endpoint_name: Option<String>,
-    token: String,
-}
-
-impl fmt::Debug for DeployVercelRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeployVercelRequest")
-            .field("project", &self.project)
-            .field("origins", &self.origins)
-            .field("endpoint_name", &self.endpoint_name)
-            .field("token", &"<redacted>")
-            .finish()
-    }
-}
-
-/// The response of `POST /api/deploy/vercel`: the registered endpoint. It never
-/// carries either credential.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct DeployVercelResponse {
-    endpoint_id: String,
-    endpoint_name: String,
-    endpoint_url: String,
-    updated: bool,
-}
-
 async fn handle<V: VercelDeployer>(
     State(state): State<AppState>,
     deployer: V,
@@ -147,7 +96,9 @@ async fn handle<V: VercelDeployer>(
         endpoint_name,
         token,
     } = body;
-    if token.trim().is_empty() {
+    // The CLI trims a pasted token too; the trimmed value is what is used.
+    let token = token.trim().to_owned();
+    if token.is_empty() {
         return Err(ApiError::bad_request("a provider token is required"));
     }
     if endpoint_name
@@ -165,7 +116,12 @@ async fn handle<V: VercelDeployer>(
         poll_interval: POLL_INTERVAL,
     };
 
-    let scratch = ScratchConfig::new(&state.store().snapshot())?;
+    // The config is snapshotted before the deployment, which can take a
+    // while. A concurrent mutation in that window is not merged into the
+    // scratch copy; the final registration below is applied under the store
+    // lock, so the live config is never lost. Accepted for a single-operator
+    // console.
+    let scratch = ScratchConfig::new(&state.store().snapshot(), &request)?;
     let report = deployer
         .deploy(scratch.path(), &request, Secret::new(token))
         .await
@@ -218,23 +174,44 @@ async fn handle<V: VercelDeployer>(
 /// A private scratch copy of the running config.
 ///
 /// The deploy library reads and registers into this copy; the real config file
-/// is never touched by it. Dropping the value removes the copy.
+/// is never touched by it. Dropping the value removes the copy on every path,
+/// including a failed deployment.
 struct ScratchConfig {
     _dir: TempDir,
     path: PathBuf,
 }
 
 impl ScratchConfig {
-    fn new(config: &Config) -> Result<Self, ApiError> {
-        let dir = tempfile::tempdir().map_err(|error| {
+    fn new(config: &Config, request: &DeployRequest) -> Result<Self, ApiError> {
+        // tempfile's default directory mode follows the umask (0755 here);
+        // the scratch file holds an endpoint credential, so the directory is
+        // forced to owner-only.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("proxy-pool-deploy-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().map_err(|error| {
             ApiError::internal(format!("could not create a scratch directory: {error}"))
         })?;
         let path = dir.path().join("config.toml");
-        // Only the endpoint registry is copied: the deploy library reads it
-        // for credential reuse and name conflicts, and web or relay secrets
-        // have no reason to reach the scratch file.
+        // Only the endpoint the deploy can reuse or collide with is copied:
+        // the library looks it up by the requested name. No other endpoint
+        // credential, and no web or relay secret, reaches the scratch file.
+        let name = request
+            .endpoint_name
+            .clone()
+            .unwrap_or_else(|| default_endpoint_name(&request.project));
+        let endpoints = config
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.name.eq_ignore_ascii_case(&name))
+            .cloned()
+            .collect();
         Config {
-            endpoints: config.endpoints.clone(),
+            endpoints,
             ..Config::default()
         }
         .save(&path)
@@ -265,5 +242,77 @@ fn deploy_error(error: DeployError) -> ApiError {
             tracing::warn!(error = %other, "vercel deploy failed");
             ApiError::internal("the deployment failed")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use proxy_pool_core::config::{Capability, Config, EndpointAuth, EndpointConfig};
+    use proxy_pool_deploy::DeployRequest;
+
+    use super::ScratchConfig;
+
+    fn endpoint(id: &str, name: &str, token: &str) -> EndpointConfig {
+        EndpointConfig {
+            id: id.into(),
+            name: name.into(),
+            endpoint: "https://relay.example".into(),
+            capabilities: vec![Capability::Fetch],
+            auth: EndpointAuth::Token {
+                token: token.into(),
+            },
+            ..EndpointConfig::default()
+        }
+    }
+
+    fn request(endpoint_name: Option<&str>) -> DeployRequest {
+        DeployRequest {
+            project: "demo".into(),
+            origins: vec!["https://api.example".into()],
+            endpoint_name: endpoint_name.map(str::to_string),
+            relay_token: "dummy-relay-token-for-the-scratch-test".into(),
+            readiness_timeout: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(5),
+        }
+    }
+
+    #[test]
+    fn the_scratch_copy_is_private_single_endpoint_and_cleaned_up() {
+        let mut config = Config::default();
+        config
+            .endpoints
+            .push(endpoint("ep_a", "wanted", "dummy-token-a"));
+        config
+            .endpoints
+            .push(endpoint("ep_b", "unrelated", "dummy-token-b"));
+
+        let scratch = ScratchConfig::new(&config, &request(Some("wanted"))).expect("the scratch");
+        let path = scratch.path().to_path_buf();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = path.parent().expect("the scratch directory");
+            let mode = std::fs::metadata(dir)
+                .expect("the scratch directory exists")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "the scratch directory is owner-only");
+        }
+
+        let saved = Config::load(&path).expect("the scratch config is valid");
+        assert_eq!(saved.endpoints.len(), 1, "only the matching endpoint");
+        assert_eq!(saved.endpoints[0].name, "wanted");
+        let text = std::fs::read_to_string(&path).expect("the scratch file");
+        assert!(
+            !text.contains("dummy-token-b"),
+            "no unrelated endpoint credential is copied"
+        );
+
+        drop(scratch);
+        assert!(!path.exists(), "the scratch copy is removed on drop");
     }
 }

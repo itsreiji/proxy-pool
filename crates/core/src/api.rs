@@ -260,6 +260,37 @@ pub struct BindingUpdate {
     pub allow_legacy_fallback: bool,
 }
 
+/// A request to deploy the Vercel fetch relay.
+///
+/// The provider token is a write-only secret: [`fmt::Debug`] redacts it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeployVercelRequest {
+    pub project: String,
+    pub origins: Vec<String>,
+    pub endpoint_name: Option<String>,
+    pub token: String,
+}
+
+impl fmt::Debug for DeployVercelRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeployVercelRequest")
+            .field("project", &self.project)
+            .field("origins", &self.origins)
+            .field("endpoint_name", &self.endpoint_name)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The registered endpoint after a deploy. It never carries either credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployVercelResponse {
+    pub endpoint_id: String,
+    pub endpoint_name: String,
+    pub endpoint_url: String,
+    pub updated: bool,
+}
+
 /// The error envelope: a stable code plus a human message with no secret.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiError {
@@ -556,6 +587,18 @@ mod tests {
             imported_pools: 2,
             imported_bindings: 3,
         });
+        roundtrip(&DeployVercelRequest {
+            project: "demo".into(),
+            origins: vec!["https://api.example".into()],
+            endpoint_name: Some("relay-primary".into()),
+            token: "dummy-provider-token".into(),
+        });
+        roundtrip(&DeployVercelResponse {
+            endpoint_id: "ep_0123456789abcdef".into(),
+            endpoint_name: "relay-primary".into(),
+            endpoint_url: "https://demo-abc.vercel.app".into(),
+            updated: false,
+        });
     }
 
     #[test]
@@ -620,6 +663,20 @@ mod tests {
             "the pass must not be printed"
         );
         assert!(debug.contains("alice"), "the user stays visible");
+
+        let deploy = DeployVercelRequest {
+            project: "demo".into(),
+            origins: vec!["https://api.example".into()],
+            endpoint_name: None,
+            token: "dummy-provider-token".into(),
+        };
+        let debug = format!("{deploy:?}");
+        assert!(
+            !debug.contains("dummy-provider-token"),
+            "the provider token must not be printed"
+        );
+        assert!(debug.contains("<redacted>"), "the token is marked redacted");
+        assert!(debug.contains("demo"), "the project stays visible");
     }
 
     #[test]

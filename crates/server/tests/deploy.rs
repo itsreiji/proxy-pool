@@ -421,6 +421,26 @@ async fn invalid_origins_are_400_before_any_provider_use() {
 }
 
 #[tokio::test]
+async fn a_pasted_token_is_trimmed_before_use() {
+    let token = provider_token();
+    let deployer = RecordingDeployer::success();
+    let (_dir, _state, router) = test_app(deployer.clone());
+
+    let (status, body) = post(router, deploy_body(&format!("  {token}\n"))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the padded token is accepted: {body}"
+    );
+    let records = deployer.records();
+    assert!(!records.is_empty(), "the provider was called");
+    assert!(
+        records.iter().all(|record| record.token == token),
+        "the token is used trimmed, exactly like the CLI"
+    );
+}
+
+#[tokio::test]
 async fn deploy_requires_session() {
     let deployer = RecordingDeployer::success();
     let mut config = common::test_config();

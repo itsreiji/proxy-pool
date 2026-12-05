@@ -12,6 +12,20 @@ fetch dispatch) is implemented locally, but production fetch egress stays
 disabled until a provider connector passes the connection-time safety gate.
 M5-M7 are planned.
 
+## Build prerequisites
+
+- Rust 1.85 or newer (Rust 2024 edition).
+- For the web UI: the `wasm32-unknown-unknown` target and the Dioxus CLI.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install dioxus-cli --version 0.7.10 --locked
+```
+
+Build the UI bundle with `crates/ui/build.sh` (runs `dx bundle --release`
+and syncs the output into `crates/ui/dist`); `cargo` alone embeds the
+committed placeholder.
+
 - Spec: [docs/PLAN.md](docs/PLAN.md)
 - UI design direction: [DESIGN.md](DESIGN.md)
 - Plans: [docs/superpowers/plans/](docs/superpowers/plans/)

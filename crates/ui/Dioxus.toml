@@ -1,0 +1,6 @@
+[application]
+name = "proxy-pool-ui"
+out_dir = "dist"
+
+[web.app]
+title = "proxy-pool"

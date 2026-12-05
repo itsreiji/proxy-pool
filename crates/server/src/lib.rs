@@ -1,10 +1,12 @@
 //! Axum web server for the proxy-pool console.
 //!
-//! [`app`] builds the router, [`WebServer`] owns the listener. The API modules
-//! are added in the following M5 tasks; `/healthz` and the static UI are here.
+//! [`app`] builds the router, [`WebServer`] owns the listener. Login, JWT
+//! sessions, the login rate limit and the CSRF check live in [`auth`].
 
 pub mod assets;
+pub mod auth;
 pub mod error;
+pub mod rate_limit;
 pub mod state;
 
 use std::{future::Future, io, net::SocketAddr};
@@ -12,8 +14,9 @@ use std::{future::Future, io, net::SocketAddr};
 use axum::{
     Json, Router,
     http::Uri,
+    middleware,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get, post},
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -22,15 +25,40 @@ pub use error::ApiError;
 pub use state::{AppState, ConfigStore};
 
 /// Builds the router: liveness, the API namespace and the UI fallback.
+///
+/// `/api/login` is the only API route reachable without a session; every
+/// other `/api` path goes through the session guard (and every state-changing
+/// request through the same-origin check) when a web password is configured.
 pub fn app(state: AppState) -> Router {
+    let guard_state = state.clone();
+    let protected: Router<AppState> = Router::new()
+        .route("/api/session", get(auth::session))
+        .route("/api", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
+        .route_layer(middleware::from_fn_with_state(
+            guard_state,
+            auth::require_session,
+        ));
+
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/login", post(auth::login))
+        // Logout always clears the cookie, even when the session already
+        // expired; it is still behind the same-origin check.
+        .route("/api/logout", post(auth::logout))
+        .merge(protected)
+        .route_layer(middleware::from_fn(auth::csrf_check))
         .fallback(fallback)
         .with_state(state)
 }
 
 async fn healthz() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
+}
+
+/// An unknown API path, answered behind the session guard when one is set.
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("no such API route")
 }
 
 /// Unknown API paths get the JSON envelope; every other path is a UI route.
@@ -83,9 +111,13 @@ impl WebServer {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
         let listener = TcpListener::from_std(self.listener)?;
-        axum::serve(listener, self.router)
-            .with_graceful_shutdown(shutdown)
-            .await
+        axum::serve(
+            listener,
+            self.router
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
     }
 }
 
@@ -100,7 +132,7 @@ mod tests {
     use proxy_pool_core::config::{Config, WebConfig};
     use proxy_pool_proxy::pool::SharedRuntime;
 
-    use super::{AppState, WebServer};
+    use super::{AppState, WebServer, auth::AuthState};
 
     fn state_with(web: WebConfig) -> AppState {
         let config = Config {
@@ -108,7 +140,9 @@ mod tests {
             ..Config::default()
         };
         let shared = SharedRuntime::from_config(&config);
+        let auth = AuthState::from_web(&config.web, [1u8; 32]);
         AppState {
+            auth,
             config: Arc::new(RwLock::new(config)),
             config_path: PathBuf::new(),
             shared,

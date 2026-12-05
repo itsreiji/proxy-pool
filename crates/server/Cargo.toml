@@ -20,7 +20,9 @@ axum.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }
 tower-http.workspace = true
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+rand.workspace = true
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

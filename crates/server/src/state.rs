@@ -9,11 +9,13 @@ use std::{
 use proxy_pool_core::{config::Config, error::Error};
 use proxy_pool_proxy::pool::SharedRuntime;
 
-use crate::error::ApiError;
+use crate::{auth::AuthState, error::ApiError};
 
 /// Everything a request handler needs: the loaded config, where it is saved,
-/// the shared health/stats runtime and the process identity.
+/// the shared health/stats runtime, the web auth state and the process
+/// identity.
 pub struct AppState {
+    pub auth: AuthState,
     pub config: Arc<RwLock<Config>>,
     pub config_path: PathBuf,
     pub shared: SharedRuntime,
@@ -21,11 +23,12 @@ pub struct AppState {
     pub version: &'static str,
 }
 
-// `SharedRuntime` holds two `Arc`s; cloning the state shares the same health
-// and statistics rather than rebuilding them.
+// `SharedRuntime` holds two `Arc`s and `AuthState` shares its rate limiter;
+// cloning the state shares them rather than rebuilding them.
 impl Clone for AppState {
     fn clone(&self) -> Self {
         Self {
+            auth: self.auth.clone(),
             config: Arc::clone(&self.config),
             config_path: self.config_path.clone(),
             shared: SharedRuntime {
@@ -40,11 +43,22 @@ impl Clone for AppState {
 
 impl AppState {
     /// Loads and validates the config at `path`.
+    ///
+    /// The web JWT secret is generated and persisted here on first start; a
+    /// failed save is an error so the server never runs with an ephemeral
+    /// secret.
     pub fn load(path: PathBuf) -> Result<Self, Error> {
         let config = Config::load(&path)?;
         let shared = SharedRuntime::from_config(&config);
-        Ok(Self {
+        let store = ConfigStore {
             config: Arc::new(RwLock::new(config)),
+            path: path.clone(),
+        };
+        let auth = AuthState::from_store(&store)
+            .map_err(|error| Error::Invalid(format!("web auth: {error}")))?;
+        Ok(Self {
+            auth,
+            config: store.config,
             config_path: path,
             shared,
             started: Instant::now(),

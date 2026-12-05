@@ -8,7 +8,7 @@ use proxy_pool_core::api::{DeployVercelRequest, DeployVercelResponse};
 
 use crate::{
     api::ApiClient,
-    dialogs::{Dialog, Field, FieldError, field_error},
+    dialogs::{Dialog, Field, FieldError, error_id, field_error},
 };
 
 /// The deploy form's raw values.
@@ -163,6 +163,7 @@ pub fn DeployDialog(on_close: EventHandler<()>, on_deployed: EventHandler<()>) -
                         error: field_error(&current_errors, "project").map(str::to_string),
                         input {
                             id: "deploy-project",
+                            aria_describedby: error_id(&current_errors, "project", "deploy-project"),
                             class: "input",
                             r#type: "text",
                             required: true,
@@ -177,6 +178,7 @@ pub fn DeployDialog(on_close: EventHandler<()>, on_deployed: EventHandler<()>) -
                         error: field_error(&current_errors, "origins").map(str::to_string),
                         textarea {
                             id: "deploy-origins",
+                            aria_describedby: error_id(&current_errors, "origins", "deploy-origins"),
                             class: "input",
                             rows: "2",
                             placeholder: "https://api.example",
@@ -204,6 +206,7 @@ pub fn DeployDialog(on_close: EventHandler<()>, on_deployed: EventHandler<()>) -
                         error: field_error(&current_errors, "token").map(str::to_string),
                         input {
                             id: "deploy-token",
+                            aria_describedby: error_id(&current_errors, "token", "deploy-token"),
                             class: "input",
                             r#type: "password",
                             autocomplete: "off",

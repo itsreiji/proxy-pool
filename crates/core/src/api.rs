@@ -26,6 +26,8 @@ pub struct EndpointSummary {
     pub kind: EndpointKind,
     pub endpoint: String,
     pub capabilities: Vec<Capability>,
+    /// Canonical HTTPS origins allowed to call a fetch endpoint. Not a secret.
+    pub allowed_origins: Vec<String>,
     pub enabled: bool,
     /// `unknown`, `healthy` or `dead`.
     pub health: String,
@@ -54,6 +56,7 @@ impl From<&EndpointConfig> for EndpointSummary {
             kind: endpoint.kind,
             endpoint: endpoint.endpoint.clone(),
             capabilities: endpoint.capabilities.clone(),
+            allowed_origins: endpoint.allowed_origins.clone(),
             enabled: endpoint.enabled,
             health: "unknown".into(),
             in_flight: 0,
@@ -289,6 +292,37 @@ pub struct DeployVercelResponse {
     pub endpoint_name: String,
     pub endpoint_url: String,
     pub updated: bool,
+}
+
+/// One endpoint's manual test outcome.
+///
+/// A manual test reports only: it never writes routing health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointTestReport {
+    /// `healthy` when the probe answered 204, `dead` otherwise.
+    pub status: String,
+    pub latency_ms: Option<u64>,
+    /// A human error with no credential and no endpoint URL.
+    pub error: Option<String>,
+}
+
+/// One member's outcome in a manual pool test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolMemberTest {
+    pub endpoint_id: String,
+    pub endpoint_name: String,
+    /// `healthy`, `dead`, `skipped` or `missing`.
+    pub status: String,
+    pub latency_ms: Option<u64>,
+    /// A human error with no credential and no endpoint URL.
+    pub error: Option<String>,
+}
+
+/// The response of a manual pool test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolTestReport {
+    pub pool_id: String,
+    pub members: Vec<PoolMemberTest>,
 }
 
 /// The error envelope: a stable code plus a human message with no secret.
@@ -579,6 +613,21 @@ mod tests {
             error: "conflict".into(),
             message: "the endpoint is used by a pool".into(),
         });
+        roundtrip(&EndpointTestReport {
+            status: "healthy".into(),
+            latency_ms: Some(12),
+            error: None,
+        });
+        roundtrip(&PoolTestReport {
+            pool_id: "pool_0123456789abcdef".into(),
+            members: vec![PoolMemberTest {
+                endpoint_id: "ep_0123456789abcdef".into(),
+                endpoint_name: "primary".into(),
+                status: "dead".into(),
+                latency_ms: Some(30),
+                error: Some("the endpoint answered HTTP 500".into()),
+            }],
+        });
         roundtrip(&ExportOptions {
             include_secrets: true,
         });
@@ -610,7 +659,21 @@ mod tests {
         assert_eq!(summary.endpoint, endpoint.endpoint);
         assert_eq!(summary.kind, EndpointKind::Cloudflare);
         assert_eq!(summary.capabilities, vec![Capability::Tunnel]);
+        assert!(
+            summary.allowed_origins.is_empty(),
+            "the default endpoint authorizes no origin"
+        );
         assert!(summary.enabled);
+
+        let with_origins = EndpointConfig {
+            allowed_origins: vec!["https://api.example".into()],
+            ..test_endpoint()
+        };
+        assert_eq!(
+            EndpointSummary::from(&with_origins).allowed_origins,
+            vec!["https://api.example"],
+            "the summary carries the allowed origins; they are not a secret"
+        );
         assert_eq!(summary.health, "unknown");
         assert_eq!(summary.attempts, 0);
         assert_eq!(summary.latency_ms, None);

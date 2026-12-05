@@ -14,7 +14,9 @@ pub enum DeleteTarget {
     Pool {
         id: String,
         name: String,
-        bound_clients: Vec<String>,
+        /// `None` while the bindings are loading or failed to load, so the
+        /// confirmation does not claim that no client is bound.
+        bound_clients: Option<Vec<String>>,
     },
     Binding {
         client: String,
@@ -26,7 +28,7 @@ impl DeleteTarget {
         Self::Endpoint { id, name }
     }
 
-    pub fn pool(id: String, name: String, bound_clients: Vec<String>) -> Self {
+    pub fn pool(id: String, name: String, bound_clients: Option<Vec<String>>) -> Self {
         Self::Pool {
             id,
             name,
@@ -65,19 +67,28 @@ pub fn delete_consequence(target: &DeleteTarget) -> String {
         ),
         DeleteTarget::Pool {
             name,
-            bound_clients,
+            bound_clients: None,
+            ..
+        } => format!(
+            "Delete pool '{name}'? The bindings are still loading, so the clients using it are unknown. The delete is refused while any binding points at it."
+        ),
+        DeleteTarget::Pool {
+            name,
+            bound_clients: Some(bound_clients),
             ..
         } if bound_clients.is_empty() => format!(
             "Delete pool '{name}'? No client is bound to it; its member endpoints stay registered."
         ),
         DeleteTarget::Pool {
             name,
-            bound_clients,
+            bound_clients: Some(bound_clients),
             ..
         } => format!(
             "Delete pool '{name}'? Bindings for {} still point at it, so the delete is refused until they are changed.",
             bound_clients.join(", ")
         ),
+        DeleteTarget::Binding { client } if client == "*" => "Delete the binding for '*'? Requests with no exact binding have no pool to route to and become unbound."
+            .to_string(),
         DeleteTarget::Binding { client } => format!(
             "Delete the binding for '{client}'? Its traffic falls back to the '*' binding, or is unbound when there is none."
         ),
@@ -130,7 +141,7 @@ mod tests {
         let pool = DeleteTarget::pool(
             "pool_0123456789abcdef".into(),
             "default".into(),
-            vec!["*".into(), "http".into()],
+            Some(vec!["*".into(), "http".into()]),
         );
         let message = delete_consequence(&pool);
         assert!(message.contains("default"), "the pool is named: {message}");
@@ -161,10 +172,30 @@ mod tests {
         );
         assert_eq!(binding.path(), "/bindings/http");
 
-        let unbound = DeleteTarget::pool("pool_a".into(), "spare".into(), Vec::new());
+        let unbound = DeleteTarget::pool("pool_a".into(), "spare".into(), Some(Vec::new()));
         assert!(
             delete_consequence(&unbound).contains("No client is bound"),
             "an unbound pool says so instead of inventing a client"
+        );
+
+        let unknown = DeleteTarget::pool("pool_a".into(), "spare".into(), None);
+        let message = delete_consequence(&unknown);
+        assert!(
+            message.contains("still loading") && !message.contains("No client is bound"),
+            "a loading binding list never claims that nothing is bound: {message}"
+        );
+
+        let wildcard = DeleteTarget::binding("*".into());
+        let message = delete_consequence(&wildcard);
+        assert!(
+            message.contains("unbound") && !message.contains("falls back"),
+            "deleting the '*' binding makes traffic unbound, it does not fall back to itself: {message}"
+        );
+
+        let exact = DeleteTarget::binding("http".into());
+        assert!(
+            delete_consequence(&exact).contains("falls back"),
+            "an exact binding falls back to '*'"
         );
     }
 }

@@ -21,7 +21,6 @@ use proxy_pool_core::{
     pool::Registry,
 };
 use proxy_pool_transport::health::probe_health;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -185,24 +184,8 @@ async fn remove(
     Ok(Json(json!({ "status": "deleted", "id": deleted })))
 }
 
-/// One member's outcome in a pool test.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolMemberTest {
-    pub endpoint_id: String,
-    pub endpoint_name: String,
-    /// `healthy`, `dead`, `skipped` or `missing`.
-    pub status: String,
-    pub latency_ms: Option<u64>,
-    /// A human error with no credential and no endpoint URL.
-    pub error: Option<String>,
-}
-
-/// The response of `POST /api/pools/{id}/test`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolTestReport {
-    pub pool_id: String,
-    pub members: Vec<PoolMemberTest>,
-}
+/// The manual pool test report types, shared with the console.
+pub use proxy_pool_core::api::{PoolMemberTest, PoolTestReport};
 
 /// A probe result before it is paired with its member.
 #[derive(Debug)]

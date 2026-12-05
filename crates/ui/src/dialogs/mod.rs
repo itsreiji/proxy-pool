@@ -43,6 +43,13 @@ pub fn field_error<'a>(errors: &'a [FieldError], field: &str) -> Option<&'a str>
         .map(|error| error.message.as_str())
 }
 
+/// The `aria-describedby` target of a field's error, when it has one.
+///
+/// [`Field`] renders the error with the id `{html_for}-error`.
+pub fn error_id(errors: &[FieldError], field: &str, html_for: &str) -> Option<String> {
+    field_error(errors, field).map(|_| format!("{html_for}-error"))
+}
+
 /// Keeps Tab and Shift+Tab inside the dialog and moves focus into it.
 ///
 /// The listener is attached to the dialog element itself, so it disappears

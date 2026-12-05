@@ -5,7 +5,7 @@ use proxy_pool_core::api::{BindingSummary, BindingUpdate, PoolSummary};
 
 use crate::{
     api::ApiClient,
-    dialogs::{Dialog, Field, FieldError, field_error},
+    dialogs::{Dialog, Field, FieldError, error_id, field_error},
 };
 
 /// The client keys M5 accepts, matching the server.
@@ -173,6 +173,7 @@ pub fn BindingDialog(
                     select {
                         id: "binding-client",
                         class: "input",
+                        aria_describedby: error_id(&current_errors, "client", "binding-client"),
                         value: current.client.clone(),
                         disabled: editing,
                         onchange: move |event| form.set(BindingForm { client: event.value(), ..form() }),
@@ -186,7 +187,9 @@ pub fn BindingDialog(
                     if current.pool_ids.is_empty() {
                         p { class: "field__hint", "No pools in this binding. It routes nothing unless the legacy fallback is allowed." }
                     } else {
-                        ol { class: "ordered-list",
+                        ol {
+                            class: "ordered-list",
+                            aria_describedby: field_error(&current_errors, "pools").map(|_| "binding-pools-error"),
                             for (index, pool_id) in current.pool_ids.iter().enumerate() {
                                 li { key: "{pool_id}", class: "ordered-list__item",
                                     span { class: "ordered-list__name", "{pool_name(pool_id)}" }
@@ -232,9 +235,11 @@ pub fn BindingDialog(
                         p { class: "field__hint", "Every pool is already in this binding." }
                     } else {
                         div { class: "add-row",
+                            label { class: "field__label", r#for: "binding-add-pool", "Add a pool" }
                             select {
                                 id: "binding-add-pool",
                                 class: "input",
+                                aria_describedby: field_error(&current_errors, "pools").map(|_| "binding-pools-error"),
                                 onchange: move |event| {
                                     let pool_id = event.value();
                                     if !pool_id.is_empty() {
@@ -249,7 +254,7 @@ pub fn BindingDialog(
                         }
                     }
                     if let Some(error) = field_error(&current_errors, "pools") {
-                        p { class: "field-error", role: "alert", "{error}" }
+                        p { id: "binding-pools-error", class: "field-error", role: "alert", "{error}" }
                     }
                 }
                 label { class: "check",

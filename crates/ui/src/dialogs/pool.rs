@@ -8,7 +8,7 @@ use proxy_pool_core::{
 
 use crate::{
     api::ApiClient,
-    dialogs::{Dialog, Field, FieldError, field_error},
+    dialogs::{Dialog, Field, FieldError, error_id, field_error},
 };
 
 /// Every strategy the select offers, in display order.
@@ -46,13 +46,28 @@ pub fn strategy_from_str(value: &str) -> Strategy {
     }
 }
 
-/// One member row: whether the endpoint is in the pool, and its weight.
+/// One member row: whether the endpoint is in the pool, whether the member
+/// is enabled, and its weight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberForm {
     pub endpoint_id: String,
     pub endpoint_name: String,
     pub included: bool,
+    pub enabled: bool,
     pub weight: String,
+}
+
+impl MemberForm {
+    /// A row for an endpoint that is not in the pool yet.
+    pub fn candidate(endpoint_id: String, endpoint_name: String) -> Self {
+        Self {
+            endpoint_id,
+            endpoint_name,
+            included: false,
+            enabled: true,
+            weight: "1".into(),
+        }
+    }
 }
 
 /// The pool form's raw values.
@@ -78,22 +93,19 @@ impl PoolForm {
         }
     }
 
-    pub fn from_summary(pool: &PoolSummary, endpoints: &[MemberForm]) -> Self {
-        let members = endpoints
+    /// The form for an existing pool. Rows come from the pool itself, so a
+    /// member is never dropped when the endpoint list has not loaded, and the
+    /// member's enabled flag is preserved.
+    pub fn from_summary(pool: &PoolSummary) -> Self {
+        let members = pool
+            .members
             .iter()
-            .map(|row| {
-                let member = pool
-                    .members
-                    .iter()
-                    .find(|member| member.endpoint_id == row.endpoint_id);
-                MemberForm {
-                    endpoint_id: row.endpoint_id.clone(),
-                    endpoint_name: row.endpoint_name.clone(),
-                    included: member.is_some(),
-                    weight: member
-                        .map(|member| member.weight.to_string())
-                        .unwrap_or_else(|| "1".into()),
-                }
+            .map(|member| MemberForm {
+                endpoint_id: member.endpoint_id.clone(),
+                endpoint_name: member.endpoint_name.clone(),
+                included: true,
+                enabled: member.enabled,
+                weight: member.weight.to_string(),
             })
             .collect();
         Self {
@@ -104,6 +116,25 @@ impl PoolForm {
             members,
             edit: true,
         }
+    }
+
+    /// The rows to show now: the form's members plus any endpoint that has
+    /// loaded since the dialog opened. A late load therefore still appears.
+    pub fn visible_members(&self, endpoints: &[EndpointSummary]) -> Vec<MemberForm> {
+        let mut rows = self.members.clone();
+        for endpoint in endpoints {
+            match rows.iter_mut().find(|row| row.endpoint_id == endpoint.id) {
+                Some(row) if row.endpoint_name.is_empty() => {
+                    row.endpoint_name = endpoint.name.clone();
+                }
+                Some(_) => {}
+                None => rows.push(MemberForm::candidate(
+                    endpoint.id.clone(),
+                    endpoint.name.clone(),
+                )),
+            }
+        }
+        rows
     }
 
     fn member_inputs(&self, errors: &mut Vec<FieldError>) -> Vec<PoolMemberInput> {
@@ -121,7 +152,7 @@ impl PoolForm {
             };
             members.push(PoolMemberInput {
                 endpoint_id: row.endpoint_id.clone(),
-                enabled: true,
+                enabled: row.enabled,
                 weight,
             });
         }
@@ -180,6 +211,20 @@ pub fn validate_pool_update(form: &PoolForm) -> Result<PoolUpdate, Vec<FieldErro
     })
 }
 
+/// Includes or excludes a member row, creating it from the loaded endpoint
+/// when the operator checks an endpoint that was not in the pool.
+fn set_member(form: &mut Signal<PoolForm>, id: String, name: String, included: bool) {
+    form.with_mut(
+        |form| match form.members.iter_mut().find(|row| row.endpoint_id == id) {
+            Some(row) => row.included = included,
+            None => form.members.push(MemberForm {
+                included,
+                ..MemberForm::candidate(id, name)
+            }),
+        },
+    );
+}
+
 /// The pool create/edit dialog; `pool` is the row being edited.
 #[component]
 pub fn PoolDialog(
@@ -189,18 +234,9 @@ pub fn PoolDialog(
     on_saved: EventHandler<()>,
 ) -> Element {
     let api = use_context::<ApiClient>();
-    let rows: Vec<MemberForm> = endpoints
-        .iter()
-        .map(|endpoint| MemberForm {
-            endpoint_id: endpoint.id.clone(),
-            endpoint_name: endpoint.name.clone(),
-            included: false,
-            weight: "1".into(),
-        })
-        .collect();
     let mut form = use_signal(|| match &pool {
-        Some(found) => PoolForm::from_summary(found, &rows),
-        None => PoolForm::new(rows),
+        Some(found) => PoolForm::from_summary(found),
+        None => PoolForm::new(Vec::new()),
     });
     let mut errors = use_signal(Vec::<FieldError>::new);
     let mut server_error = use_signal(|| None::<String>);
@@ -262,6 +298,7 @@ pub fn PoolDialog(
 
     let current = form();
     let current_errors = errors();
+    let visible = current.visible_members(&endpoints);
     rsx! {
         Dialog { title, on_close,
             form { class: "form", onsubmit: submit,
@@ -274,6 +311,7 @@ pub fn PoolDialog(
                         input {
                             id: "pool-name",
                             class: "input",
+                            aria_describedby: error_id(&current_errors, "name", "pool-name"),
                             r#type: "text",
                             required: true,
                             value: "{current.name}",
@@ -303,6 +341,11 @@ pub fn PoolDialog(
                         input {
                             id: "pool-window",
                             class: "input mono",
+                            aria_describedby: error_id(
+                                &current_errors,
+                                "sticky_window_minutes",
+                                "pool-window",
+                            ),
                             r#type: "number",
                             min: "0",
                             value: "{current.sticky_window_minutes}",
@@ -312,19 +355,40 @@ pub fn PoolDialog(
                 }
                 div { class: "field",
                     span { class: "field__label", "Members" }
-                    if current.members.is_empty() {
+                    if visible.is_empty() {
                         p { class: "field__hint", "No endpoints registered yet. Add an endpoint first." }
                     } else {
                         div { class: "member-list",
-                            for (index, member) in current.members.iter().enumerate() {
+                            aria_describedby: field_error(&current_errors, "members").map(|_| "pool-members-error"),
+                            for member in visible {
                                 div { key: "{member.endpoint_id}", class: "member-row",
                                     label { class: "check",
                                         input {
                                             r#type: "checkbox",
                                             checked: member.included,
-                                            onchange: move |event| form.with_mut(|form| form.members[index].included = event.checked()),
+                                            onchange: {
+                                                let id = member.endpoint_id.clone();
+                                                let name = member.endpoint_name.clone();
+                                                move |event| set_member(&mut form, id.clone(), name.clone(), event.checked())
+                                            },
                                         }
                                         span { "{member.endpoint_name}" }
+                                    }
+                                    label { class: "check",
+                                        input {
+                                            r#type: "checkbox",
+                                            checked: member.enabled,
+                                            disabled: !member.included,
+                                            onchange: {
+                                                let id = member.endpoint_id.clone();
+                                                move |event| form.with_mut(|form| {
+                                                    if let Some(row) = form.members.iter_mut().find(|row| row.endpoint_id == id) {
+                                                        row.enabled = event.checked();
+                                                    }
+                                                })
+                                            },
+                                        }
+                                        span { class: "cell-meta", "Enabled" }
                                     }
                                     input {
                                         class: "input mono member-row__weight",
@@ -333,14 +397,21 @@ pub fn PoolDialog(
                                         aria_label: "Weight for {member.endpoint_name}",
                                         disabled: !member.included,
                                         value: "{member.weight}",
-                                        oninput: move |event| form.with_mut(|form| form.members[index].weight = event.value()),
+                                        oninput: {
+                                            let id = member.endpoint_id.clone();
+                                            move |event| form.with_mut(|form| {
+                                                if let Some(row) = form.members.iter_mut().find(|row| row.endpoint_id == id) {
+                                                    row.weight = event.value();
+                                                }
+                                            })
+                                        },
                                     }
                                 }
                             }
                         }
                     }
                     if let Some(error) = field_error(&current_errors, "members") {
-                        p { class: "field-error", role: "alert", "{error}" }
+                        p { id: "pool-members-error", class: "field-error", role: "alert", "{error}" }
                     }
                 }
                 label { class: "check",
@@ -382,8 +453,89 @@ mod tests {
             endpoint_id: format!("ep_{name}"),
             endpoint_name: name.into(),
             included,
+            enabled: true,
             weight: weight.into(),
         }
+    }
+
+    fn endpoint(name: &str) -> EndpointSummary {
+        EndpointSummary {
+            id: format!("ep_{name}"),
+            name: name.into(),
+            kind: proxy_pool_core::config::EndpointKind::Cloudflare,
+            endpoint: format!("https://{name}.example"),
+            capabilities: Vec::new(),
+            allowed_origins: Vec::new(),
+            enabled: true,
+            health: "unknown".into(),
+            in_flight: 0,
+            attempts: 0,
+            successes: 0,
+            failures: 0,
+            latency_ms: None,
+            has_token: true,
+            has_pass: false,
+        }
+    }
+
+    fn pool() -> PoolSummary {
+        PoolSummary {
+            id: "pool_0123456789abcdef".into(),
+            name: "default".into(),
+            strategy: Strategy::RoundRobin,
+            sticky_window_minutes: 30,
+            enabled: true,
+            members: vec![
+                proxy_pool_core::api::PoolMemberSummary {
+                    endpoint_id: "ep_primary".into(),
+                    endpoint_name: String::new(),
+                    enabled: false,
+                    weight: 2,
+                },
+                proxy_pool_core::api::PoolMemberSummary {
+                    endpoint_id: "ep_spare".into(),
+                    endpoint_name: "spare".into(),
+                    enabled: true,
+                    weight: 1,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_pool_edit_preserves_member_enabled_flags() {
+        let form = PoolForm::from_summary(&pool());
+        let update = validate_pool_update(&form).expect("a valid update");
+        let members = update.members.expect("members are sent");
+        assert_eq!(members.len(), 2, "every stored member is kept");
+        let primary = members
+            .iter()
+            .find(|member| member.endpoint_id == "ep_primary")
+            .expect("the primary member");
+        assert!(
+            !primary.enabled,
+            "a disabled member is not silently re-enabled"
+        );
+        assert!(members[1].enabled);
+    }
+
+    #[test]
+    fn member_rows_appear_when_the_endpoints_load_late() {
+        let form = PoolForm::from_summary(&pool());
+        // Before the endpoint list loads, the stored members are still rows.
+        let before = form.visible_members(&[]);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].endpoint_name, "", "the name is unknown yet");
+        // The list resolves later: names fill in and a new endpoint appears.
+        let after = form.visible_members(&[endpoint("primary"), endpoint("extra")]);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].endpoint_name, "primary");
+        assert!(
+            after
+                .iter()
+                .any(|row| row.endpoint_id == "ep_extra" && !row.included),
+            "a newly loaded endpoint is offered, unchecked"
+        );
     }
 
     #[test]

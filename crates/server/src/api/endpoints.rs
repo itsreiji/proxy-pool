@@ -394,15 +394,8 @@ async fn remove(
     Ok(Json(json!({ "status": "deleted", "id": deleted })))
 }
 
-/// The outcome of a manual endpoint test.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EndpointTestReport {
-    /// `healthy` when the probe answered 204, `dead` otherwise.
-    pub status: String,
-    pub latency_ms: Option<u64>,
-    /// A human error with no credential and no endpoint URL.
-    pub error: Option<String>,
-}
+/// The outcome of a manual endpoint test, shared with the console.
+pub use proxy_pool_core::api::EndpointTestReport;
 
 /// `POST /api/endpoints/{id}/test`: one authenticated probe, reported only.
 ///

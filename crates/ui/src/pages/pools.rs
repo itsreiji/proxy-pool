@@ -2,13 +2,6 @@
 //! bindings, each with its own empty, loading and error state, plus the
 //! dialogs that edit them.
 
-use dioxus::prelude::*;
-use proxy_pool_core::{
-    api::{BindingSummary, EndpointSummary, Overview, PoolSummary, TrafficTotals},
-    config::Capability,
-};
-use serde::Deserialize;
-
 use crate::{
     api::ApiClient,
     components::{
@@ -20,29 +13,14 @@ use crate::{
         TestResults, TestResultsDialog, TestRow, binding::client_label, pool::strategy_name,
     },
 };
-
-/// The manual endpoint test response. It mirrors the server's report; the
-/// server crate is not a UI dependency.
-#[derive(Debug, Deserialize)]
-struct EndpointTestReport {
-    status: String,
-    latency_ms: Option<u64>,
-    error: Option<String>,
-}
-
-/// The manual pool test response.
-#[derive(Debug, Deserialize)]
-struct PoolTestReport {
-    members: Vec<PoolMemberTest>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PoolMemberTest {
-    endpoint_name: String,
-    status: String,
-    latency_ms: Option<u64>,
-    error: Option<String>,
-}
+use dioxus::prelude::*;
+use proxy_pool_core::{
+    api::{
+        BindingSummary, EndpointSummary, EndpointTestReport, Overview, PoolSummary, PoolTestReport,
+        TrafficTotals,
+    },
+    config::Capability,
+};
 
 /// What the page has open, if anything.
 #[derive(Clone, PartialEq)]
@@ -67,8 +45,8 @@ fn latency_label(latency: Option<u64>) -> String {
 
 /// Whether a registry row matches the search text and the enabled filter.
 ///
-/// `q` matches the name, id, URL or kind, case-insensitively, like the
-/// server's own filter.
+/// The server's `q` matches the name, id and URL, case-insensitively; the
+/// table also matches the kind label because the column is visible.
 pub fn matches_filter(row: &EndpointSummary, query: &str, enabled: Option<bool>) -> bool {
     if let Some(wanted) = enabled
         && row.enabled != wanted
@@ -144,10 +122,13 @@ fn TrafficCard(
 #[component]
 fn EndpointRow(
     row: EndpointSummary,
+    testing: Option<String>,
     on_edit: EventHandler<EndpointSummary>,
     on_test: EventHandler<EndpointSummary>,
     on_delete: EventHandler<EndpointSummary>,
 ) -> Element {
+    let busy = testing.as_deref() == Some(row.id.as_str());
+    let blocked = testing.is_some();
     let fetch_only = row.capabilities == [Capability::Fetch];
     let tunnel = row.capabilities.contains(&Capability::Tunnel);
     let fetch = row.capabilities.contains(&Capability::Fetch);
@@ -203,8 +184,9 @@ fn EndpointRow(
                     button {
                         r#type: "button",
                         class: "button button--ghost",
+                        disabled: blocked,
                         onclick: move |_| on_test.call(test_row.clone()),
-                        "Test"
+                        if busy { "Testing..." } else { "Test" }
                     }
                     button {
                         r#type: "button",
@@ -222,10 +204,13 @@ fn EndpointRow(
 #[component]
 fn PoolRow(
     row: PoolSummary,
+    testing: Option<String>,
     on_edit: EventHandler<PoolSummary>,
     on_test: EventHandler<PoolSummary>,
     on_delete: EventHandler<PoolSummary>,
 ) -> Element {
+    let busy = testing.as_deref() == Some(row.id.as_str());
+    let blocked = testing.is_some();
     let members: Vec<String> = row
         .members
         .iter()
@@ -269,8 +254,9 @@ fn PoolRow(
                     button {
                         r#type: "button",
                         class: "button button--ghost",
+                        disabled: blocked,
                         onclick: move |_| on_test.call(test_row.clone()),
-                        "Test"
+                        if busy { "Testing..." } else { "Test" }
                     }
                     button {
                         r#type: "button",
@@ -354,6 +340,7 @@ pub fn Pools() -> Element {
     let mut confirm_error = use_signal(|| None::<String>);
     let mut filter_query = use_signal(String::new);
     let mut filter_enabled = use_signal(|| None::<bool>);
+    let mut testing = use_signal(|| None::<String>);
 
     let api_overview = api.clone();
     let mut overview = use_resource(move || {
@@ -392,6 +379,10 @@ pub fn Pools() -> Element {
     });
     let api_for_endpoint_test = api.clone();
     let test_endpoint = EventHandler::new(move |endpoint: EndpointSummary| {
+        if testing().is_some() {
+            return;
+        }
+        testing.set(Some(endpoint.id.clone()));
         let api = api_for_endpoint_test.clone();
         spawn(async move {
             let path = format!("/endpoints/{}/test", endpoint.id);
@@ -418,6 +409,7 @@ pub fn Pools() -> Element {
                     }],
                 },
             };
+            testing.set(None);
             open.set(OpenDialog::TestResults(results));
         });
     });
@@ -434,6 +426,10 @@ pub fn Pools() -> Element {
     });
     let api_for_pool_test = api.clone();
     let test_pool = EventHandler::new(move |pool: PoolSummary| {
+        if testing().is_some() {
+            return;
+        }
+        testing.set(Some(pool.id.clone()));
         let api = api_for_pool_test.clone();
         spawn(async move {
             let path = format!("/pools/{}/test", pool.id);
@@ -468,17 +464,21 @@ pub fn Pools() -> Element {
                     }],
                 },
             };
+            testing.set(None);
             open.set(OpenDialog::TestResults(results));
         });
     });
     let delete_pool = EventHandler::new(move |pool: PoolSummary| {
-        let bound_clients: Vec<String> = match bindings.value()() {
-            Some(Ok(rows)) => rows
-                .iter()
-                .filter(|binding| binding.pool_ids.contains(&pool.id))
-                .map(|binding| binding.client.clone())
-                .collect(),
-            _ => Vec::new(),
+        let bound_clients: Option<Vec<String>> = match bindings.value()() {
+            Some(Ok(rows)) => Some(
+                rows.iter()
+                    .filter(|binding| binding.pool_ids.contains(&pool.id))
+                    .map(|binding| binding.client.clone())
+                    .collect(),
+            ),
+            // Loading or failed: the confirmation says the clients are
+            // unknown instead of claiming that nothing is bound.
+            _ => None,
         };
         confirm_error.set(None);
         open.set(OpenDialog::Confirm(DeleteTarget::pool(
@@ -648,6 +648,7 @@ pub fn Pools() -> Element {
                                         EndpointRow {
                                             key: "{row.id}",
                                             row,
+                                            testing: testing(),
                                             on_edit: edit_endpoint,
                                             on_test: test_endpoint,
                                             on_delete: delete_endpoint,
@@ -701,6 +702,7 @@ pub fn Pools() -> Element {
                                         PoolRow {
                                             key: "{row.id}",
                                             row,
+                                            testing: testing(),
                                             on_edit: edit_pool,
                                             on_test: test_pool,
                                             on_delete: delete_pool,
@@ -815,6 +817,7 @@ mod tests {
             kind,
             endpoint: format!("https://{name}.example"),
             capabilities: Vec::new(),
+            allowed_origins: Vec::new(),
             enabled,
             health: "unknown".into(),
             in_flight: 0,

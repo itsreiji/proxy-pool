@@ -14,7 +14,7 @@ use crate::{
     api::ApiClient,
     components::Badge,
     components::Tone,
-    dialogs::{Dialog, Field, FieldError, field_error},
+    dialogs::{Dialog, Field, FieldError, error_id, field_error},
 };
 
 /// The endpoint form's raw values, as typed.
@@ -29,7 +29,6 @@ pub struct EndpointForm {
     pub user: String,
     pub pass: String,
     pub origins: String,
-    pub clear_origins: bool,
     pub enabled: bool,
     pub timeout_ms: String,
     pub max_retries: String,
@@ -53,7 +52,6 @@ impl Default for EndpointForm {
             user: String::new(),
             pass: String::new(),
             origins: String::new(),
-            clear_origins: false,
             enabled: true,
             timeout_ms: "20000".into(),
             max_retries: "1".into(),
@@ -74,7 +72,7 @@ impl EndpointForm {
             kind: endpoint.kind,
             tunnel: endpoint.capabilities.contains(&Capability::Tunnel),
             fetch: endpoint.capabilities.contains(&Capability::Fetch),
-            origins: String::new(),
+            origins: endpoint.allowed_origins.join("\n"),
             token: String::new(),
             user: String::new(),
             pass: String::new(),
@@ -86,7 +84,6 @@ impl EndpointForm {
             max_retries: String::new(),
             max_concurrent: String::new(),
             health_interval_s: String::new(),
-            clear_origins: false,
         }
     }
 
@@ -413,18 +410,13 @@ pub fn validate_update(form: &EndpointForm, _id: &str) -> Result<EndpointUpdate,
     if !errors.is_empty() {
         return Err(errors);
     }
-    let origins_text = form.origins.trim();
     Ok(EndpointUpdate {
         name: Some(form.name.trim().to_string()),
         endpoint: Some(form.endpoint.trim().to_string()),
         capabilities: Some(form.capabilities()),
-        allowed_origins: if form.clear_origins {
-            Some(Vec::new())
-        } else if origins_text.is_empty() {
-            None
-        } else {
-            Some(parse_origins(&form.origins))
-        },
+        // The field is prefilled from the summary, so saving replaces the
+        // list; clearing it removes every origin.
+        allowed_origins: Some(parse_origins(&form.origins)),
         enabled: Some(form.enabled),
         timeout_ms,
         max_retries: max_retries.map(|value| u32::try_from(value).unwrap_or(8)),
@@ -526,6 +518,7 @@ pub fn EndpointDialog(
                         error: field_error(&current_errors, "name").map(str::to_string),
                         input {
                             id: "endpoint-name",
+                        aria_describedby: error_id(&current_errors, "name", "endpoint-name"),
                             class: "input",
                             r#type: "text",
                             required: true,
@@ -565,6 +558,7 @@ pub fn EndpointDialog(
                     error: field_error(&current_errors, "endpoint").map(str::to_string),
                     input {
                         id: "endpoint-url",
+                        aria_describedby: error_id(&current_errors, "endpoint", "endpoint-url"),
                         class: "input",
                         r#type: "url",
                         required: true,
@@ -575,7 +569,9 @@ pub fn EndpointDialog(
                 }
                 div { class: "field",
                     span { class: "field__label", "Capabilities" }
-                    div { class: "check-row",
+                    div {
+                        class: "check-row",
+                        aria_describedby: error_id(&current_errors, "capabilities", "endpoint-capabilities"),
                         label { class: "check",
                             input {
                                 r#type: "checkbox",
@@ -598,7 +594,7 @@ pub fn EndpointDialog(
                         }
                     }
                     if let Some(error) = field_error(&current_errors, "capabilities") {
-                        p { class: "field-error", role: "alert", "{error}" }
+                        p { id: "endpoint-capabilities-error", class: "field-error", role: "alert", "{error}" }
                     }
                 }
                 fieldset { class: "field-group",
@@ -612,6 +608,7 @@ pub fn EndpointDialog(
                             error: field_error(&current_errors, "token").map(str::to_string),
                             input {
                                 id: "endpoint-token",
+                        aria_describedby: error_id(&current_errors, "token", "endpoint-token"),
                                 class: "input",
                                 r#type: "password",
                                 autocomplete: "off",
@@ -626,6 +623,7 @@ pub fn EndpointDialog(
                             error: field_error(&current_errors, "user").map(str::to_string),
                             input {
                                 id: "endpoint-user",
+                        aria_describedby: error_id(&current_errors, "user", "endpoint-user"),
                                 class: "input",
                                 r#type: "text",
                                 autocomplete: "off",
@@ -640,6 +638,7 @@ pub fn EndpointDialog(
                             error: field_error(&current_errors, "pass").map(str::to_string),
                             input {
                                 id: "endpoint-pass",
+                        aria_describedby: error_id(&current_errors, "pass", "endpoint-pass"),
                                 class: "input",
                                 r#type: "password",
                                 autocomplete: "off",
@@ -653,37 +652,19 @@ pub fn EndpointDialog(
                     label: "Allowed origins",
                     html_for: "endpoint-origins",
                     hint: Some(if editing {
-                        "One HTTPS origin per line or comma separated. Blank keeps the saved list.".into()
+                        "One HTTPS origin per line or comma separated. Saving replaces the list; empty removes every origin.".into()
                     } else {
                         "One HTTPS origin per line or comma separated; empty authorizes no fetch.".into()
                     }),
                     error: field_error(&current_errors, "origins").map(str::to_string),
                     textarea {
                         id: "endpoint-origins",
+                        aria_describedby: error_id(&current_errors, "origins", "endpoint-origins"),
                         class: "input",
                         rows: "2",
-                        disabled: current.clear_origins,
                         placeholder: "https://api.example",
                         value: "{current.origins}",
                         oninput: move |event| form.set(EndpointForm { origins: event.value(), ..form() }),
-                    }
-                }
-                if editing {
-                    label { class: "check",
-                        input {
-                            r#type: "checkbox",
-                            checked: current.clear_origins,
-                            onchange: move |event| {
-                                let checked = event.checked();
-                                form.with_mut(|form| {
-                                    form.clear_origins = checked;
-                                    if checked {
-                                        form.origins.clear();
-                                    }
-                                });
-                            },
-                        }
-                        span { "Remove all allowed origins" }
                     }
                 }
                 div { class: "form-grid form-grid--numbers",
@@ -694,6 +675,7 @@ pub fn EndpointDialog(
                         error: field_error(&current_errors, "timeout_ms").map(str::to_string),
                         input {
                             id: "endpoint-timeout",
+                        aria_describedby: error_id(&current_errors, "timeout_ms", "endpoint-timeout"),
                             class: "input mono",
                             r#type: "number",
                             min: "1000",
@@ -708,6 +690,7 @@ pub fn EndpointDialog(
                         error: field_error(&current_errors, "max_retries").map(str::to_string),
                         input {
                             id: "endpoint-retries",
+                        aria_describedby: error_id(&current_errors, "max_retries", "endpoint-retries"),
                             class: "input mono",
                             r#type: "number",
                             min: "0",
@@ -723,6 +706,7 @@ pub fn EndpointDialog(
                         error: field_error(&current_errors, "max_concurrent").map(str::to_string),
                         input {
                             id: "endpoint-concurrent",
+                        aria_describedby: error_id(&current_errors, "max_concurrent", "endpoint-concurrent"),
                             class: "input mono",
                             r#type: "number",
                             min: "1",
@@ -737,6 +721,7 @@ pub fn EndpointDialog(
                         error: field_error(&current_errors, "health_interval_s").map(str::to_string),
                         input {
                             id: "endpoint-health",
+                        aria_describedby: error_id(&current_errors, "health_interval_s", "endpoint-health"),
                             class: "input mono",
                             r#type: "number",
                             min: "1",
@@ -839,6 +824,52 @@ mod tests {
                 user: None,
                 pass: None,
             })
+        );
+    }
+
+    fn summary(origins: Vec<String>) -> EndpointSummary {
+        EndpointSummary {
+            id: "ep_0123456789abcdef".into(),
+            name: "primary".into(),
+            kind: EndpointKind::Cloudflare,
+            endpoint: "https://relay.example".into(),
+            capabilities: vec![Capability::Tunnel],
+            allowed_origins: origins,
+            enabled: true,
+            health: "unknown".into(),
+            in_flight: 0,
+            attempts: 0,
+            successes: 0,
+            failures: 0,
+            latency_ms: None,
+            has_token: true,
+            has_pass: false,
+        }
+    }
+
+    #[test]
+    fn an_endpoint_edit_shows_and_saves_the_stored_origins() {
+        let form = EndpointForm::from_summary(&summary(vec!["https://api.example".into()]));
+        assert_eq!(
+            form.origins, "https://api.example",
+            "the stored origins are prefilled, not hidden"
+        );
+        let update = validate_update(&form, "ep_0123456789abcdef").expect("a valid update");
+        assert_eq!(
+            update.allowed_origins,
+            Some(vec!["https://api.example".to_string()])
+        );
+
+        let cleared = EndpointForm {
+            origins: String::new(),
+            ..form
+        };
+        assert_eq!(
+            validate_update(&cleared, "ep_0123456789abcdef")
+                .expect("an empty list is valid")
+                .allowed_origins,
+            Some(Vec::new()),
+            "clearing the field removes every origin"
         );
     }
 

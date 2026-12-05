@@ -175,7 +175,7 @@ until each check is actually run.
 
 | Date | Browser | Check | Result | Notes |
 | ---- | ------- | ----- | ------ | ----- |
-| 2026-12-05 | none available | click-through attempt | NOT RUN | The web console was started (`--features embedded-ui`, `/healthz` 200) but no browser could be launched: no Chrome/Chromium is installed in this environment. The checklist stays unrun; install a browser or enable Playwright Chromium to fill it |
+| 2026-12-05 | Playwright Chromium (headless, 1280x800 and 375x800) | automated click-through | PARTIAL PASS (17/17 automated checks) | Run against a local embedded-ui build at `98b5c18` (isolated target dir, temp config, loopback only). Covered: login form renders; wrong password shows the inline error; correct login lands on the pools page; session survives a reload; `/listeners`, `/bindings`, `/settings` render and survive deep-link reloads; theme toggles and persists; 375px width has no horizontal overflow; a dialog opens, traps focus, closes on Escape and returns focus; an endpoint is created and the restart banner appears; Vercel shows the Fetch only badge; a disabled endpoint shows the Disabled badge; the endpoint test opens a results dialog; deleting an endpoint used by a pool is refused with the reason; export renders TOML without secrets; no unexpected console errors. NOT covered by this run: sign-out, the five-failure rate limit, `/endpoints/:id` deep link, full Tab traversal and ARIA tabs, loading/error states, binding edit, pool test, deploy with a real token, export with secrets and import refusal. Screenshots were captured outside the repository. |
 
 ### antislop Delivery Gate (M5)
 
@@ -200,7 +200,7 @@ coordinator runs it afterwards.
 | R-32 keyboard | PASS (source) | `:focus-visible` ring, Escape closes dialogs, focus trap in `dialogs/mod.rs`, ARIA tabs with roving tabindex. Browser keyboard is NOT ASSESSABLE |
 | R-33 patch scripts | PASS | No source or CSS patch script; all source is hand-written |
 | R-34 themes | PASS (source) | Both themes define every token; dark ratios pass. Browser rendering is NOT ASSESSABLE |
-| R-35 click-through | NOT ASSESSABLE | No browser was run by the implementer; the checklist above is for the coordinator |
+| R-35 click-through | PARTIAL PASS | An automated Playwright Chromium pass at `98b5c18` covered 17 checks (login, routes with deep links, theme, narrow width, dialog focus/Escape, endpoint create/edit/test, badges, delete conflict, secret-free export, console); see the table above. The remaining manual items (sign-out, rate limit, ARIA tabs, loading/error states, binding edit, pool test, deploy, secret export and import) are still unrun |
 | R-36 fabricated claims | PASS | No security, compliance or performance claim in the UI |
 | R-37 design direction | PASS | `DESIGN.md` exists with identity, palette and dials |
 | R-38 fabricated content | PASS | Tables show API data or honest empty states |

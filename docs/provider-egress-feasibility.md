@@ -182,8 +182,9 @@ Evaluated against the M4 requirements:
 
 - **(a) approved origin:** partially. An exact `Host`/`Domain`/`URL` Allow policy (plus a
   catch-all Block) restricts the requested origin, and a DNS `Host` policy restricts what
-  can resolve. These match names, not the connected address; only a `Destination IP` or
-  `SNI` Network policy ties policy to the L4 destination. The policy set is tenant
+  can resolve. These match names, not the connected address; only a `Destination IP`
+  Network policy ties policy to the IP destination, and only an `SNI` policy ties it to the
+  TLS server name. The policy set is tenant
   configuration that can change independently of the relay, so the relay's own allowlist
   remains necessary.
 - **(b) connected address public:** not established. `Destination IP` is a Network selector
@@ -193,14 +194,15 @@ Evaluated against the M4 requirements:
   Client." Whether HTTP-proxied Worker traffic exposes its actual connected IP to Network
   policy is not documented.
 - **(c) TLS identity:** not established. HTTP inspection of HTTPS requires TLS decryption,
-  which means Gateway terminates the Worker's TLS; the Worker then verifies Gateway's
-  certificate, not the origin's, and Gateway's verification of the origin certificate is not
-  documented. Without decryption, `Host`/`URL` HTTP policies cannot apply; only SNI-based
-  Network policies can, and the Worker's end-to-end TLS verification remains its own.
+  which means Gateway terminates the Worker's TLS. **Inference:** the Worker then verifies
+  Gateway's certificate, not the origin's, while Gateway's verification of the origin
+  certificate is not documented. Without decryption, `Host`/`URL` HTTP policies cannot
+  apply; only SNI-based Network policies can. **Inference:** in that mode the Worker's TLS is
+  end-to-end and its own verification is the only origin identity check.
 
-Gateway therefore documents a policy enforcement point and logging, not an equivalent
-enforced boundary for (b) and (c). It also cannot host the internal connector contract:
-over `cf1:network`, `connect()` is plaintext-only, so an HTTPS exchange must use
+**Inference:** Gateway therefore documents a policy enforcement point and logging, not an
+equivalent enforced boundary for (b) and (c). It also cannot host the internal connector
+contract: over `cf1:network`, `connect()` is plaintext-only, so an HTTPS exchange must use
 `binding.fetch()`, which returns control of the dial and TLS to Gateway.
 
 ### Verdict
@@ -245,8 +247,8 @@ is a hypothesis to test, not provider evidence.
   > — <https://vercel.com/docs/functions/limitations>
 - The Edge runtime cannot run this connector: it provides "a subset of Web APIs such as
   `fetch`, `Request`, and `Response`", and its compatible Node modules list does not include
-  `net` or `tls` (<https://vercel.com/docs/functions/runtimes/edge>). The connector therefore
-  requires the Node.js runtime.
+  `net` or `tls` (<https://vercel.com/docs/functions/runtimes/edge>). **Inference:** the
+  connector therefore requires the Node.js runtime.
 
 The Node.js primitives needed for connection-time enforcement are documented:
 
@@ -315,9 +317,9 @@ Vercel documents static egress addresses, not destination filtering:
   the private network around the project's functions, not an allowlist of outbound
   destinations.
 
-These controls fix which source address the origin sees. They do not restrict which
-destination the function may reach, and no documented Vercel egress allowlist or filtering
-proxy was found.
+**Inference:** these controls fix which source address the origin sees; they do not
+restrict which destination the function may reach. No documented Vercel egress allowlist or
+filtering proxy was found.
 
 ### A connector the documented primitives support
 
@@ -331,14 +333,16 @@ proxy was found.
    Indication) extension by default"; with the `socket` option, "`path`, `host`, and `port`
    are ignored, except for certificate validation" (<https://nodejs.org/api/tls.html>).
    `checkServerIdentity` verifies the certificate against this `servername`.
-3. On `secureConnect`, compare `socket.remoteAddress` with the pinned address
-   (normalising IPv4-mapped IPv6) and destroy the socket before writing any request bytes on
-   mismatch.
+3. On `secureConnect`, check `socket.remoteAddress` for membership in the frozen address set
+   (normalising IPv4-mapped IPv6). On a non-member **or an undefined address**, destroy the
+   socket and fail before writing any request bytes.
 4. Send exactly one request on that socket, return any 3xx unchanged instead of following
-   `Location`, and never retry or re-resolve.
+   `Location`, then close the connection after the exchange completes. Never retry, re-resolve
+   or reuse the connection (no keep-alive).
 
-This satisfies (a) by the relay's allowlist, (b) by pinning plus a pre-request peer check, and
-(c) by explicit SNI plus the default `checkServerIdentity` against that servername.
+**Inference:** composed from these documented primitives, the connector satisfies (a) by the
+relay's allowlist, (b) by pinning plus a pre-request peer check, and (c) by explicit SNI plus
+the default `checkServerIdentity` against that servername.
 
 ### Verdict
 

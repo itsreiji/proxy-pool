@@ -12,16 +12,16 @@ pub struct TemplateFile {
     pub contents: String,
 }
 
-const ADAPTER: &str = include_str!("../../../../../workers/vercel-fetch/api/relay.js");
-const HANDLER: &str = include_str!("../../../../../workers/fetch-relay/src/index.js");
-const POLICY: &str = include_str!("../../../../../workers/fetch-relay/src/policy.js");
-const EGRESS: &str = include_str!("../../../../../workers/fetch-relay/src/egress.js");
+const ADAPTER: &str = include_str!("../../../../workers/vercel-fetch/api/relay.js");
+const HANDLER: &str = include_str!("../../../../workers/fetch-relay/src/index.js");
+const POLICY: &str = include_str!("../../../../workers/fetch-relay/src/policy.js");
+const EGRESS: &str = include_str!("../../../../workers/fetch-relay/src/egress.js");
 const PACKAGE: &str = r#"{
   "private": true,
   "type": "module"
 }
 "#;
-const VERCEL: &str = include_str!("../../../../../workers/vercel-fetch/vercel.json");
+const VERCEL: &str = include_str!("../../../../workers/vercel-fetch/vercel.json");
 
 const REPOSITORY_IMPORT: &str = "../../fetch-relay/src/index.js";
 const PACKAGED_IMPORT: &str = "../lib/fetch-relay/index.js";

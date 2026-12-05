@@ -13,7 +13,7 @@ use proxy_pool_core::{
 use rand::{RngExt, distr::Alphanumeric};
 use url::Url;
 
-use crate::deploy::{
+use crate::{
     ALLOWED_ORIGINS_ENV, DeployError, EndpointRegistration, RELAY_TOKEN_ENV, register_endpoint,
 };
 
@@ -211,7 +211,7 @@ fn existing_endpoint(
     let name = request
         .endpoint_name
         .clone()
-        .unwrap_or_else(|| crate::deploy::registration::default_endpoint_name(&request.project));
+        .unwrap_or_else(|| crate::registration::default_endpoint_name(&request.project));
     let Some(endpoint) = config
         .endpoints
         .iter()
@@ -234,7 +234,7 @@ async fn wait_until_ready<P>(
     provider: &mut P,
     request: &DeployRequest,
     deployment: Deployment,
-    project: &crate::deploy::vercel::api::Project,
+    project: &crate::vercel::api::Project,
 ) -> Result<Deployment, DeployError>
 where
     P: Provider,
@@ -281,7 +281,7 @@ where
 
 fn check_identity(
     deployment: &Deployment,
-    project: &crate::deploy::vercel::api::Project,
+    project: &crate::vercel::api::Project,
 ) -> Result<(), DeployError> {
     if deployment.project_id.as_deref() != Some(project.id.as_str()) {
         return Err(DeployError::ProjectMismatch {

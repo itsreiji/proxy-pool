@@ -7,7 +7,7 @@ use std::{io::Read, path::PathBuf, time::Duration};
 
 use proxy_pool_core::config::Config;
 
-use crate::deploy::{
+use crate::{
     DeployError, Secret, VercelApi,
     vercel::{
         orchestrate::{DeployRequest, RelayHealthProbe, deploy_vercel},

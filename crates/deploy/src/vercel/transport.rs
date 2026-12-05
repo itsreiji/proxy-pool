@@ -17,7 +17,7 @@ use tokio_rustls::{
     rustls::{self, pki_types::ServerName},
 };
 
-use crate::deploy::{DeployError, Secret};
+use crate::{DeployError, Secret};
 
 pub const API_HOST: &str = "api.vercel.com";
 pub const API_PORT: u16 = 443;
@@ -237,9 +237,9 @@ mod tests {
 
     use super::*;
 
-    const CERT: &[u8] = include_bytes!("../../../../transport/tests/fixtures/relay-test-cert.der");
-    const KEY: &[u8] = include_bytes!("../../../../transport/tests/fixtures/relay-test-key.der");
-    const ROOT: &[u8] = include_bytes!("../../../../transport/tests/fixtures/relay-test-root.der");
+    const CERT: &[u8] = include_bytes!("../../../transport/tests/fixtures/relay-test-cert.der");
+    const KEY: &[u8] = include_bytes!("../../../transport/tests/fixtures/relay-test-key.der");
+    const ROOT: &[u8] = include_bytes!("../../../transport/tests/fixtures/relay-test-root.der");
     const WAIT: Duration = Duration::from_secs(5);
 
     fn roots() -> rustls::RootCertStore {

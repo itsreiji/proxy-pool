@@ -1,6 +1,6 @@
 //! `proxy-pool deploy <provider>`.
 
-use crate::deploy::{DeployError, vercel};
+use crate::{DeployError, vercel};
 
 #[derive(clap::Args)]
 pub struct Args {

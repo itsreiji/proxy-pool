@@ -1,3 +1,27 @@
-//! Deploy library shared by the CLI and the web server.
+//! Deployment orchestration: provider transport, template packaging and
+//! local endpoint registration.
 //!
-//! The Vercel deploy module moves here from `crates/cli` in M5 Task 4.
+//! Provider and endpoint credentials are distinct values. The provider access
+//! token only authenticates to the provider API; the relay credential is only
+//! sent to a deployment whose identity was verified first.
+
+pub mod args;
+pub mod registration;
+pub mod secret;
+pub mod vercel;
+
+mod error;
+
+pub use args::{Args, run};
+pub use error::DeployError;
+pub use registration::{
+    ALLOWED_ORIGINS_ENV, EndpointRegistration, RELAY_TOKEN_ENV, RegisteredEndpoint,
+    register_endpoint,
+};
+pub use secret::Secret;
+pub use vercel::api::VercelApi;
+pub use vercel::transport::{Method, ProviderRequest, ProviderResponse, Transport};
+pub use vercel::{
+    DeployReport, DeployRequest, Deployment, DeploymentRequest, EnvTarget, EnvType, HealthProbe,
+    Project, Provider, ReadyState, RelayHealthProbe, deploy_vercel,
+};

@@ -9,12 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proxy_pool_cli::deploy::{
+use proxy_pool_core::config::{Capability, Config, EndpointAuth, EndpointKind};
+use proxy_pool_deploy::{
     DeployError, DeployRequest, Deployment, DeploymentRequest, EndpointRegistration, EnvTarget,
     EnvType, HealthProbe, Method, Project, Provider, ProviderRequest, ProviderResponse, ReadyState,
     RelayHealthProbe, Secret, Transport, VercelApi, deploy_vercel, register_endpoint,
 };
-use proxy_pool_core::config::{Capability, Config, EndpointAuth, EndpointKind};
 
 const PROVIDER_TOKEN: &str = "provider-access-token-synthetic";
 const RELAY_TOKEN: &str = "relay-endpoint-credential-synthetic-0123456789";
@@ -1036,7 +1036,7 @@ async fn provider_redirects_are_a_failure_and_never_followed() {
 
 #[test]
 fn packaging_routes_fetch_and_health_and_keeps_egress_disabled() {
-    let files = proxy_pool_cli::deploy::vercel::template::files();
+    let files = proxy_pool_deploy::vercel::template::files();
     let read = |path: &str| {
         files
             .iter()

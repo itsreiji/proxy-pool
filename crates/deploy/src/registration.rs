@@ -10,7 +10,7 @@ use proxy_pool_core::{
     pool::Registry,
 };
 
-use crate::deploy::DeployError;
+use crate::DeployError;
 
 /// Environment variable holding the endpoint credential.
 pub const RELAY_TOKEN_ENV: &str = "MAGPIE_RELAY_TOKEN";

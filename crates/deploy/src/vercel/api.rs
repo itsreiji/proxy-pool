@@ -8,7 +8,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::json;
 
-use crate::deploy::{DeployError, Secret};
+use crate::{DeployError, Secret};
 
 use super::template;
 use super::transport::{Method, ProviderRequest, Transport};

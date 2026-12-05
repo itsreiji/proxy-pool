@@ -11,10 +11,26 @@ transform; the packaged template leaves `MAGPIE_RELAY_BASE_PATH` empty.
 | `/fetch` | GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS | One approved HTTPS origin request |
 | `/health` | HEAD | Authenticated reachability probe, empty 204 |
 
-Run `npm test` here for the shared adapter contract and no-tunnel test.
-Configuration (exactly one credential form, `MAGPIE_RELAY_ALLOWED_ORIGINS`,
-optional base path) and the wire contract are in `docs/relay.md` and
-[`../fetch-relay/README.md`](../fetch-relay/README.md).
+Run `npm test` here for the shared adapter contract, the no-tunnel test and the
+egress connector suite. Configuration (exactly one credential form,
+`MAGPIE_RELAY_ALLOWED_ORIGINS`, optional base path) and the wire contract are in
+`docs/relay.md` and [`../fetch-relay/README.md`](../fetch-relay/README.md).
+
+## Egress connector (not enabled)
+
+`src/egress.js` is the Vercel Node.js connector from the reviewed design in
+`docs/provider-egress-feasibility.md`. It resolves once and refuses any
+non-public or mixed answer, dials only through a pinned `lookup` that never
+re-resolves, sets TLS `servername` explicitly with `rejectUnauthorized: true`,
+checks `socket.remoteAddress` by set membership before any request byte, and
+performs exactly one HTTP exchange with no redirect following and no retry.
+
+It is **not wired into the adapter**: `../fetch-relay/src/egress.js` remains
+`supported: false`, so production fetch still answers 502
+`safety-unavailable`. The connector's `supported` export is false as well.
+Enabling it requires a deployed Vercel canary proving that the runtime reports
+the pinned peer address and refuses non-pinned lookups; local loopback tests
+cannot prove provider behavior.
 
 ## Deploy
 

@@ -23,9 +23,10 @@ mocks. They do not prove provider egress, live deployment or SSO behavior.
 ## Fetch relay and Vercel deployment (M4)
 
 Automated counterparts are the Rust and Node suites above. These checks need a
-real provider and were NOT run. The provider egress connector is not
-implemented, so a fetch cannot succeed in production yet; a health `204` only
-proves reachability and credentials.
+real provider and were NOT run. No provider egress connector is enabled, so a
+fetch cannot succeed in production yet; a health `204` only proves reachability
+and credentials. The Vercel connector in `workers/vercel-fetch/src/egress.js`
+is local-test only until a deployed canary proves the pinned peer address.
 
 1. Deploy with a real token:
    `proxy-pool deploy vercel --project <name> --origin https://<approved-origin>`.

@@ -218,6 +218,8 @@ on its own.
 
 The fetch path has the same residual risk plus a stronger requirement: the
 provider must bind the connection to validated public addresses and verify TLS
-identity for the approved host. Until that connector is implemented and
-reviewed, production fetch refuses before dialing, so the limitation is closed
-by refusal rather than by the guard.
+identity for the approved host. A Vercel Node.js connector implementing that
+contract exists in `workers/vercel-fetch/src/egress.js`, but it is not enabled:
+no deployed runtime has proven the pinned peer address, so production fetch
+still refuses before dialing and the limitation is closed by refusal rather
+than by the guard.

@@ -80,11 +80,15 @@ Official documentation was queried through Context7, read-only:
   and [Functions](https://vercel.com/docs/functions): the Web-standard default
   `{ fetch(request) }` adapter and streaming response are documented. The retrieved
   documentation did not establish connection-time public-only enforcement for
-  a global fetch call. No provider connector has been implemented or verified.
+  a global fetch call.
 
-The blocker is a documented, implemented and independently tested connector or
-equivalent enforced provider boundary for each runtime. DNS preflight followed
-by independent `fetch(url)` is not acceptable. Health 204 is not evidence of
+The Vercel Node.js connector now exists in `../vercel-fetch/src/egress.js`
+(pinned lookup, explicit SNI, peer-address check, single exchange) and is
+covered by loopback tests, but it is not wired into this handler and no
+provider runtime has been verified. The blocker remains a documented,
+independently tested connector on the deployed runtime, or an equivalent
+enforced provider boundary. DNS preflight followed by independent
+`fetch(url)` is not acceptable. Health 204 is not evidence of
 that boundary. No live provider requests, credentials, deployments or protection
 changes were used. Vercel packaging/routing and deployment CLI belong to Task 6.
 

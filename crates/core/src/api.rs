@@ -1,0 +1,572 @@
+//! JSON DTOs shared by the web server and the UI.
+//!
+//! The module is serde-only so it also compiles to WASM. Secrets are
+//! write-only: responses carry `has_token` / `has_pass`, never a token or a
+//! password value, and the request types that do carry them redact their
+//! [`std::fmt::Debug`] output.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    config::{BindingConfig, Capability, EndpointAuth, EndpointConfig, EndpointKind, PoolConfig},
+    strategy::Strategy,
+};
+
+/// One row of the endpoint registry.
+///
+/// The conversion from [`EndpointConfig`] only fills the static fields;
+/// `health`, `in_flight` and the counters are merged by the server from the
+/// shared health state and endpoint stats.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndpointSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: EndpointKind,
+    pub endpoint: String,
+    pub capabilities: Vec<Capability>,
+    pub enabled: bool,
+    /// `unknown`, `healthy` or `dead`.
+    pub health: String,
+    pub in_flight: u64,
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub latency_ms: Option<u64>,
+    /// A token is configured; the value is never exposed.
+    pub has_token: bool,
+    /// A basic-auth password is configured; the value is never exposed.
+    pub has_pass: bool,
+}
+
+impl From<&EndpointConfig> for EndpointSummary {
+    fn from(endpoint: &EndpointConfig) -> Self {
+        let (has_token, has_pass) = match &endpoint.auth {
+            EndpointAuth::Token { token } => (!token.is_empty(), false),
+            EndpointAuth::Basic { pass, .. } => (false, !pass.is_empty()),
+        };
+        Self {
+            id: endpoint.id.clone(),
+            name: endpoint.name.clone(),
+            kind: endpoint.kind,
+            endpoint: endpoint.endpoint.clone(),
+            capabilities: endpoint.capabilities.clone(),
+            enabled: endpoint.enabled,
+            health: "unknown".into(),
+            in_flight: 0,
+            attempts: 0,
+            successes: 0,
+            failures: 0,
+            latency_ms: None,
+            has_token,
+            has_pass,
+        }
+    }
+}
+
+/// One pool with its members.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolSummary {
+    pub id: String,
+    pub name: String,
+    pub strategy: Strategy,
+    pub sticky_window_minutes: u64,
+    pub enabled: bool,
+    pub members: Vec<PoolMemberSummary>,
+}
+
+/// One member of a [`PoolSummary`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolMemberSummary {
+    pub endpoint_id: String,
+    /// Resolved by the server from the registry; empty in the raw conversion.
+    pub endpoint_name: String,
+    pub enabled: bool,
+    pub weight: u32,
+}
+
+impl From<&PoolConfig> for PoolSummary {
+    fn from(pool: &PoolConfig) -> Self {
+        Self {
+            id: pool.id.clone(),
+            name: pool.name.clone(),
+            strategy: pool.strategy,
+            sticky_window_minutes: pool.sticky_window_minutes,
+            enabled: pool.enabled,
+            members: pool
+                .members
+                .iter()
+                .map(|member| PoolMemberSummary {
+                    endpoint_id: member.endpoint.clone(),
+                    endpoint_name: String::new(),
+                    enabled: member.enabled,
+                    weight: member.weight,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A client's binding to an ordered list of pools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BindingSummary {
+    pub client: String,
+    pub pool_ids: Vec<String>,
+    pub allow_legacy_fallback: bool,
+}
+
+impl From<&BindingConfig> for BindingSummary {
+    fn from(binding: &BindingConfig) -> Self {
+        Self {
+            client: binding.client.clone(),
+            pool_ids: binding.pool_ids.clone(),
+            allow_legacy_fallback: binding.allow_legacy_fallback,
+        }
+    }
+}
+
+/// The traffic summary served to the pools page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    pub totals: TrafficTotals,
+    pub endpoints: Vec<EndpointSummary>,
+    /// RFC 3339 timestamp of when the snapshot was taken.
+    pub generated_at: String,
+}
+
+/// Aggregate counters across every endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrafficTotals {
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub in_flight: u64,
+    pub latency_ms: Option<u64>,
+}
+
+/// A login request.
+///
+/// The password is a write-only secret: [`fmt::Debug`] redacts it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The current session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub username: String,
+    /// RFC 3339 expiry of the session token.
+    pub expires_at: String,
+}
+
+/// Write-only credentials for an endpoint.
+///
+/// Every field is optional: an absent or blank value keeps the stored secret.
+/// [`fmt::Debug`] reports presence only, never a value.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AuthInput {
+    pub token: Option<String>,
+    pub user: Option<String>,
+    pub pass: Option<String>,
+}
+
+impl fmt::Debug for AuthInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthInput")
+            .field("token", &self.token.is_some())
+            .field("user", &self.user)
+            .field("pass", &self.pass.is_some())
+            .finish()
+    }
+}
+
+/// A request to create a manual endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndpointCreate {
+    pub name: String,
+    pub endpoint: String,
+    pub kind: EndpointKind,
+    pub capabilities: Vec<Capability>,
+    pub auth: AuthInput,
+    pub allowed_origins: Vec<String>,
+    pub enabled: bool,
+    pub timeout_ms: u64,
+    pub max_retries: u32,
+    pub max_concurrent: usize,
+    pub health_interval_s: u64,
+}
+
+/// A partial endpoint edit: every field is optional and absent means keep.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EndpointUpdate {
+    pub name: Option<String>,
+    pub endpoint: Option<String>,
+    pub capabilities: Option<Vec<Capability>>,
+    pub allowed_origins: Option<Vec<String>>,
+    pub enabled: Option<bool>,
+    pub timeout_ms: Option<u64>,
+    pub max_retries: Option<u32>,
+    pub max_concurrent: Option<usize>,
+    pub health_interval_s: Option<u64>,
+    pub auth: Option<AuthInput>,
+}
+
+/// A pool member in a create or update request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolMemberInput {
+    pub endpoint_id: String,
+    pub enabled: bool,
+    pub weight: u32,
+}
+
+/// A request to create a pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolCreate {
+    pub name: String,
+    pub strategy: Strategy,
+    pub sticky_window_minutes: u64,
+    pub members: Vec<PoolMemberInput>,
+    pub enabled: bool,
+}
+
+/// A partial pool edit: every field is optional and absent means keep.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoolUpdate {
+    pub name: Option<String>,
+    pub strategy: Option<Strategy>,
+    pub sticky_window_minutes: Option<u64>,
+    pub members: Option<Vec<PoolMemberInput>>,
+    pub enabled: Option<bool>,
+}
+
+/// A request to replace a client binding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BindingUpdate {
+    pub pool_ids: Vec<String>,
+    pub allow_legacy_fallback: bool,
+}
+
+/// The error envelope: a stable code plus a human message with no secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
+    pub message: String,
+}
+
+/// Options for a config export. Secrets are excluded unless asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportOptions {
+    #[serde(default)]
+    pub include_secrets: bool,
+}
+
+/// What an import merged into the config.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub imported_endpoints: usize,
+    pub imported_pools: usize,
+    pub imported_bindings: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+
+    use serde::{Serialize, de::DeserializeOwned};
+
+    use super::*;
+    use crate::{
+        config::{
+            BindingConfig, Capability, EndpointAuth, EndpointConfig, EndpointKind, PoolConfig,
+            PoolMember,
+        },
+        strategy::Strategy,
+    };
+
+    fn roundtrip<T>(value: &T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        let json = serde_json::to_string(value).expect("a DTO serializes to JSON");
+        let back: T = serde_json::from_str(&json).expect("a DTO deserializes from JSON");
+        assert_eq!(&back, value, "a DTO survives a JSON roundtrip");
+    }
+
+    fn test_endpoint() -> EndpointConfig {
+        EndpointConfig {
+            id: "ep_0123456789abcdef".into(),
+            name: "primary".into(),
+            endpoint: "https://relay.example".into(),
+            capabilities: vec![Capability::Tunnel],
+            auth: EndpointAuth::Token {
+                token: "dummy-token-value".into(),
+            },
+            ..EndpointConfig::default()
+        }
+    }
+
+    fn test_pool() -> PoolConfig {
+        PoolConfig {
+            id: "pool_0123456789abcdef".into(),
+            name: "default".into(),
+            strategy: Strategy::Weighted,
+            members: vec![PoolMember {
+                endpoint: "ep_0123456789abcdef".into(),
+                weight: 3,
+                ..PoolMember::default()
+            }],
+            ..PoolConfig::default()
+        }
+    }
+
+    fn test_binding() -> BindingConfig {
+        BindingConfig {
+            client: "*".into(),
+            pool_ids: vec!["pool_0123456789abcdef".into()],
+            allow_legacy_fallback: true,
+        }
+    }
+
+    #[test]
+    fn endpoint_summary_never_carries_secrets() {
+        let token = "dummy-token-value";
+        let endpoint = EndpointConfig {
+            auth: EndpointAuth::Token {
+                token: token.into(),
+            },
+            ..test_endpoint()
+        };
+        let summary = EndpointSummary::from(&endpoint);
+        assert!(summary.has_token, "a token is reported as present");
+        assert!(!summary.has_pass, "no password is configured");
+        let json = serde_json::to_string(&summary).expect("the summary serializes");
+        assert!(
+            !json.contains(token),
+            "the token value must never be serialized"
+        );
+        assert!(
+            json.contains("\"has_token\":true"),
+            "the presence flag is serialized"
+        );
+
+        let pass = "dummy-pass-value";
+        let endpoint = EndpointConfig {
+            auth: EndpointAuth::Basic {
+                user: "alice".into(),
+                pass: pass.into(),
+            },
+            ..test_endpoint()
+        };
+        let summary = EndpointSummary::from(&endpoint);
+        assert!(summary.has_pass, "a password is reported as present");
+        assert!(!summary.has_token, "no token is configured");
+        let json = serde_json::to_string(&summary).expect("the summary serializes");
+        assert!(
+            !json.contains(pass),
+            "the password value must never be serialized"
+        );
+        assert!(
+            json.contains("\"has_pass\":true"),
+            "the presence flag is serialized"
+        );
+    }
+
+    #[test]
+    fn api_dtos_roundtrip() {
+        let endpoint = test_endpoint();
+        let summary = EndpointSummary::from(&endpoint);
+        roundtrip(&summary);
+        roundtrip(&PoolSummary::from(&test_pool()));
+        roundtrip(&PoolMemberSummary {
+            endpoint_id: "ep_0123456789abcdef".into(),
+            endpoint_name: "primary".into(),
+            enabled: false,
+            weight: 2,
+        });
+        roundtrip(&BindingSummary::from(&test_binding()));
+        roundtrip(&Overview {
+            totals: TrafficTotals {
+                attempts: 7,
+                successes: 5,
+                failures: 2,
+                in_flight: 1,
+                latency_ms: Some(42),
+            },
+            endpoints: vec![summary],
+            generated_at: "2026-12-05T00:00:00Z".into(),
+        });
+        roundtrip(&TrafficTotals {
+            attempts: 0,
+            successes: 0,
+            failures: 0,
+            in_flight: 0,
+            latency_ms: None,
+        });
+        roundtrip(&LoginRequest {
+            username: "admin".into(),
+            password: "dummy-login-password".into(),
+        });
+        roundtrip(&SessionInfo {
+            username: "admin".into(),
+            expires_at: "2026-12-05T12:00:00Z".into(),
+        });
+        roundtrip(&EndpointCreate {
+            name: "primary".into(),
+            endpoint: "https://relay.example".into(),
+            kind: EndpointKind::Vercel,
+            capabilities: vec![Capability::Fetch],
+            auth: AuthInput {
+                token: Some("dummy-token-value".into()),
+                user: None,
+                pass: None,
+            },
+            allowed_origins: vec!["https://api.example".into()],
+            enabled: true,
+            timeout_ms: 20_000,
+            max_retries: 1,
+            max_concurrent: 32,
+            health_interval_s: 60,
+        });
+        roundtrip(&EndpointUpdate {
+            name: Some("renamed".into()),
+            endpoint: Some("https://relay.example".into()),
+            capabilities: Some(vec![Capability::Tunnel]),
+            allowed_origins: Some(Vec::new()),
+            enabled: Some(false),
+            timeout_ms: Some(5000),
+            max_retries: Some(0),
+            max_concurrent: Some(4),
+            health_interval_s: Some(30),
+            auth: Some(AuthInput {
+                token: None,
+                user: Some("alice".into()),
+                pass: Some("dummy-pass-value".into()),
+            }),
+        });
+        roundtrip(&AuthInput {
+            token: None,
+            user: None,
+            pass: None,
+        });
+        roundtrip(&PoolCreate {
+            name: "default".into(),
+            strategy: Strategy::Sticky,
+            sticky_window_minutes: 30,
+            members: vec![PoolMemberInput {
+                endpoint_id: "ep_0123456789abcdef".into(),
+                enabled: true,
+                weight: 1,
+            }],
+            enabled: true,
+        });
+        roundtrip(&PoolUpdate {
+            name: Some("renamed".into()),
+            strategy: Some(Strategy::Latency),
+            sticky_window_minutes: Some(5),
+            members: Some(Vec::new()),
+            enabled: Some(false),
+        });
+        roundtrip(&PoolMemberInput {
+            endpoint_id: "ep_0123456789abcdef".into(),
+            enabled: false,
+            weight: 2,
+        });
+        roundtrip(&BindingUpdate {
+            pool_ids: vec!["pool_0123456789abcdef".into()],
+            allow_legacy_fallback: false,
+        });
+        roundtrip(&ApiError {
+            error: "conflict".into(),
+            message: "the endpoint is used by a pool".into(),
+        });
+        roundtrip(&ExportOptions {
+            include_secrets: true,
+        });
+        roundtrip(&ImportReport {
+            imported_endpoints: 1,
+            imported_pools: 2,
+            imported_bindings: 3,
+        });
+    }
+
+    #[test]
+    fn config_conversions_fill_the_summaries() {
+        let endpoint = test_endpoint();
+        let summary = EndpointSummary::from(&endpoint);
+        assert_eq!(summary.id, endpoint.id);
+        assert_eq!(summary.name, endpoint.name);
+        assert_eq!(summary.endpoint, endpoint.endpoint);
+        assert_eq!(summary.kind, EndpointKind::Cloudflare);
+        assert_eq!(summary.capabilities, vec![Capability::Tunnel]);
+        assert!(summary.enabled);
+        assert_eq!(summary.health, "unknown");
+        assert_eq!(summary.attempts, 0);
+        assert_eq!(summary.latency_ms, None);
+        assert!(summary.has_token);
+        assert!(!summary.has_pass);
+
+        let pool = test_pool();
+        let summary = PoolSummary::from(&pool);
+        assert_eq!(summary.id, pool.id);
+        assert_eq!(summary.name, pool.name);
+        assert_eq!(summary.strategy, Strategy::Weighted);
+        assert_eq!(summary.sticky_window_minutes, pool.sticky_window_minutes);
+        assert!(summary.enabled);
+        assert_eq!(summary.members.len(), 1);
+        assert_eq!(summary.members[0].endpoint_id, "ep_0123456789abcdef");
+        assert_eq!(summary.members[0].weight, 3);
+
+        let binding = test_binding();
+        let summary = BindingSummary::from(&binding);
+        assert_eq!(summary.client, binding.client);
+        assert_eq!(summary.pool_ids, binding.pool_ids);
+        assert!(summary.allow_legacy_fallback);
+    }
+
+    #[test]
+    fn request_dtos_redact_credentials_in_debug() {
+        let login = LoginRequest {
+            username: "admin".into(),
+            password: "dummy-login-password".into(),
+        };
+        let debug = format!("{login:?}");
+        assert!(
+            !debug.contains("dummy-login-password"),
+            "the login password must not be printed"
+        );
+        assert!(debug.contains("admin"), "the username stays visible");
+
+        let auth = AuthInput {
+            token: Some("dummy-token-value".into()),
+            user: Some("alice".into()),
+            pass: Some("dummy-pass-value".into()),
+        };
+        let debug = format!("{auth:?}");
+        assert!(
+            !debug.contains("dummy-token-value"),
+            "the token must not be printed"
+        );
+        assert!(
+            !debug.contains("dummy-pass-value"),
+            "the pass must not be printed"
+        );
+        assert!(debug.contains("alice"), "the user stays visible");
+    }
+
+    #[test]
+    fn export_options_default_to_no_secrets() {
+        assert!(!ExportOptions::default().include_secrets);
+    }
+}

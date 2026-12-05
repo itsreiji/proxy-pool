@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use proxy_pool_core::config::Config;
 
-use crate::Error;
+use proxy_pool_cli::{Error, resolve_config_path};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -12,7 +12,7 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<(), Error> {
-    let path = crate::resolve_config_path(args.config)?;
+    let path = resolve_config_path(args.config)?;
     let config = Config::load(&path)
         .map_err(|error| Error::Message(format!("{}: {error}", path.display())))?;
 

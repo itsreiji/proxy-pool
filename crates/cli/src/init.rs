@@ -6,7 +6,7 @@ use proxy_pool_core::{
 };
 use rand::{RngExt, distr::Alphanumeric};
 
-use crate::Error;
+use proxy_pool_cli::{Error, resolve_config_path};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -19,7 +19,7 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<(), Error> {
-    let path = crate::resolve_config_path(args.config)?;
+    let path = resolve_config_path(args.config)?;
     if path.exists() && !args.force {
         return Err(Error::Message(format!(
             "{} already exists; pass --force to overwrite",

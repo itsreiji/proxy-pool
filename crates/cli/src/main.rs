@@ -1,23 +1,9 @@
 mod check;
 mod init;
-mod run;
-
-use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use proxy_pool_cli::deploy;
-use proxy_pool_core::config::Config;
+use proxy_pool_cli::{deploy, run};
 use tracing_subscriber::EnvFilter;
-
-#[derive(Debug, thiserror::Error)]
-enum Error {
-    #[error("{0}")]
-    Message(String),
-    #[error(transparent)]
-    Core(#[from] proxy_pool_core::error::Error),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-}
 
 #[derive(Parser)]
 #[command(
@@ -50,7 +36,7 @@ fn main() -> std::process::ExitCode {
         Command::Run(args) => run::run(args),
         Command::Check(args) => check::run(args),
         Command::Deploy(args) => {
-            deploy::run(args).map_err(|error| Error::Message(error.to_string()))
+            deploy::run(args).map_err(|error| proxy_pool_cli::Error::Message(error.to_string()))
         }
     };
     match result {
@@ -59,12 +45,5 @@ fn main() -> std::process::ExitCode {
             eprintln!("proxy-pool: {error}");
             std::process::ExitCode::FAILURE
         }
-    }
-}
-
-fn resolve_config_path(config: Option<PathBuf>) -> Result<PathBuf, Error> {
-    match config {
-        Some(path) => Ok(path),
-        None => Ok(Config::default_path()?),
     }
 }

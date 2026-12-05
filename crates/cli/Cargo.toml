@@ -10,9 +10,15 @@ repository.workspace = true
 name = "proxy-pool"
 path = "src/main.rs"
 
+[features]
+default = []
+# Embeds the built UI bundle in the web console (see proxy-pool-server).
+embedded-ui = ["proxy-pool-server/embedded-ui"]
+
 [dependencies]
 proxy-pool-core.workspace = true
 proxy-pool-proxy.workspace = true
+proxy-pool-server.workspace = true
 proxy-pool-deploy.workspace = true
 tokio.workspace = true
 clap.workspace = true

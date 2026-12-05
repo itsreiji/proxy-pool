@@ -49,7 +49,24 @@ impl AppState {
     /// secret.
     pub fn load(path: PathBuf) -> Result<Self, Error> {
         let config = Config::load(&path)?;
+        Self::from_config(config, path)
+    }
+
+    /// Builds the state over an already-loaded config with a fresh shared
+    /// runtime.
+    pub fn from_config(config: Config, path: PathBuf) -> Result<Self, Error> {
         let shared = SharedRuntime::from_config(&config);
+        Self::from_config_with_runtime(config, path, &shared)
+    }
+
+    /// Builds the state over an already-loaded config and an existing shared
+    /// runtime, so the proxy, the health monitor and the console all observe
+    /// one health and stats state.
+    pub fn from_config_with_runtime(
+        config: Config,
+        path: PathBuf,
+        shared: &SharedRuntime,
+    ) -> Result<Self, Error> {
         let store = ConfigStore {
             config: Arc::new(RwLock::new(config)),
             path: path.clone(),
@@ -60,7 +77,10 @@ impl AppState {
             auth,
             config: store.config,
             config_path: path,
-            shared,
+            shared: SharedRuntime {
+                health: Arc::clone(&shared.health),
+                stats: Arc::clone(&shared.stats),
+            },
             started: Instant::now(),
             version: env!("CARGO_PKG_VERSION"),
         })

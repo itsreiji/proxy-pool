@@ -27,7 +27,7 @@ use proxy_pool_transport::health::probe_health;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, extract::ApiJson};
 
 /// The endpoint routes, mounted behind the session guard by [`crate::app`].
 pub fn router() -> Router<AppState> {
@@ -206,7 +206,7 @@ fn health_status_name(status: HealthStatus) -> &'static str {
 /// resulting config exactly like the CLI's `check`.
 async fn create(
     State(state): State<AppState>,
-    Json(request): Json<EndpointCreate>,
+    ApiJson(request): ApiJson<EndpointCreate>,
 ) -> Result<(StatusCode, Json<EndpointSummary>), ApiError> {
     let endpoint = EndpointConfig {
         id: Registry::new_endpoint_id(),
@@ -266,7 +266,7 @@ fn auth_for_create(input: AuthInput) -> Result<EndpointAuth, ApiError> {
 async fn update(
     Path(id): Path<String>,
     State(state): State<AppState>,
-    Json(request): Json<EndpointUpdate>,
+    ApiJson(request): ApiJson<EndpointUpdate>,
 ) -> Result<Json<EndpointSummary>, ApiError> {
     let updated = state
         .store()
@@ -363,16 +363,29 @@ async fn remove(
                 .position(|endpoint| endpoint.id == id)
                 .ok_or_else(|| ApiError::not_found(format!("no endpoint '{id}'")))?;
             // Bindings reference pools only, so a pool member check covers
-            // every binding that could reach this endpoint.
+            // every binding that could reach this endpoint; the reason names
+            // the bound client when there is one so the conflict is precise.
             if let Some(pool) = config
                 .pools
                 .iter()
                 .find(|pool| pool.members.iter().any(|member| member.endpoint == id))
             {
-                return Err(ApiError::conflict(format!(
-                    "endpoint '{id}' is used by pool '{}'",
-                    pool.id
-                )));
+                let clients: Vec<&str> = config
+                    .bindings
+                    .iter()
+                    .filter(|binding| binding.pool_ids.contains(&pool.id))
+                    .map(|binding| binding.client.as_str())
+                    .collect();
+                let reason = if clients.is_empty() {
+                    format!("endpoint '{id}' is used by pool '{}'", pool.id)
+                } else {
+                    format!(
+                        "endpoint '{id}' is used by pool '{}' (bound to client '{}')",
+                        pool.id,
+                        clients.join("', '")
+                    )
+                };
+                return Err(ApiError::conflict(reason));
             }
             config.endpoints.remove(position);
             Ok(())
@@ -482,7 +495,7 @@ pub struct BulkResponse {
 /// test batch reports an unknown id as `missing` and still probes the rest.
 async fn bulk(
     State(state): State<AppState>,
-    Json(request): Json<BulkRequest>,
+    ApiJson(request): ApiJson<BulkRequest>,
 ) -> Result<Json<BulkResponse>, ApiError> {
     if request.ids.is_empty() {
         return Err(ApiError::bad_request("ids must not be empty"));

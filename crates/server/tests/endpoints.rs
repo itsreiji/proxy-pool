@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::{net::TcpListener, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Router,
@@ -24,6 +24,7 @@ use proxy_pool_core::{
 use proxy_pool_server::{AppState, app};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 /// A dummy token: no real credential lives in the test source.
@@ -73,12 +74,32 @@ fn config_with(
     config
 }
 
-/// A loopback port with nothing listening on it.
-fn closed_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("the bound address").port();
-    drop(listener);
-    port
+/// A loopback server that accepts and immediately closes every connection.
+///
+/// The listener stays bound for the whole test, so a probe always reaches a
+/// real refusing port instead of racing another process for a freed one.
+struct RefusingServer {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RefusingServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn refusing_server() -> RefusingServer {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback listener");
+    let addr = listener.local_addr().expect("the bound address");
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    RefusingServer { addr, task }
 }
 
 fn create_payload(
@@ -461,7 +482,7 @@ async fn patch_with_blank_auth_keeps_the_secret() {
 
 #[tokio::test]
 async fn delete_is_409_while_a_pool_or_binding_uses_it() {
-    let pool = PoolConfig {
+    let pool_a = PoolConfig {
         id: "pool_a".into(),
         name: "default".into(),
         members: vec![PoolMember {
@@ -470,36 +491,99 @@ async fn delete_is_409_while_a_pool_or_binding_uses_it() {
         }],
         ..PoolConfig::default()
     };
-    let binding = BindingConfig {
-        client: "*".into(),
-        pool_ids: vec!["pool_a".into()],
-        allow_legacy_fallback: false,
+    let pool_b = PoolConfig {
+        id: "pool_b".into(),
+        name: "other".into(),
+        members: vec![PoolMember {
+            endpoint: "ep_b".into(),
+            ..PoolMember::default()
+        }],
+        ..PoolConfig::default()
     };
     let config = config_with(
         vec![endpoint("ep_a", "primary"), endpoint("ep_b", "other")],
-        vec![pool],
-        vec![binding],
+        vec![pool_a, pool_b],
+        vec![],
     );
     let (_dir, client) = Client::new(config);
+    let before = Config::load(&client.state.config_path).expect("the config is valid");
 
+    // A pool member alone: the reason names the pool, not a client.
     let (status, body) = client
         .call_json("DELETE", "/api/endpoints/ep_a", None)
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "conflict");
+    let message = body["message"].as_str().expect("a message").to_string();
     assert!(
-        body["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("pool_a")),
-        "the reason names the pool: {body}"
+        message.contains("pool_a"),
+        "the reason names the pool: {message}"
+    );
+    assert!(
+        !message.contains("bound to client"),
+        "no binding uses that pool: {message}"
     );
     assert_eq!(
         client.state.store().snapshot().endpoints.len(),
         2,
         "nothing is deleted"
     );
+    assert_eq!(
+        Config::load(&client.state.config_path).expect("the config is valid"),
+        before,
+        "a 409 leaves the config file unchanged"
+    );
 
-    // Once the pool and its binding are gone, the endpoint deletes.
+    // A binding to that pool: the reason names the client too.
+    client
+        .state
+        .store()
+        .mutate(|config| {
+            config.bindings.push(BindingConfig {
+                client: "*".into(),
+                pool_ids: vec!["pool_a".into()],
+                allow_legacy_fallback: false,
+            });
+            Ok(())
+        })
+        .expect("the binding is added");
+    let before = Config::load(&client.state.config_path).expect("the config is valid");
+    let (status, body) = client
+        .call_json("DELETE", "/api/endpoints/ep_a", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let message = body["message"].as_str().expect("a message").to_string();
+    assert!(
+        message.contains("pool_a") && message.contains("bound to client '*'"),
+        "the reason names the binding: {message}"
+    );
+    assert_eq!(
+        Config::load(&client.state.config_path).expect("the config is valid"),
+        before,
+        "a 409 leaves the config file unchanged"
+    );
+
+    // A binding elsewhere is not a reason: only pool_a uses the endpoint.
+    client
+        .state
+        .store()
+        .mutate(|config| {
+            config.bindings[0].pool_ids = vec!["pool_b".into()];
+            Ok(())
+        })
+        .expect("the binding moves");
+    let (status, body) = client
+        .call_json("DELETE", "/api/endpoints/ep_a", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let message = body["message"].as_str().expect("a message").to_string();
+    assert!(message.contains("pool_a"), "{message}");
+    assert!(
+        !message.contains("bound to client"),
+        "pool_a is not bound: {message}"
+    );
+
+    // Once no pool or binding reaches the endpoint, it deletes.
     client
         .state
         .store()
@@ -508,7 +592,7 @@ async fn delete_is_409_while_a_pool_or_binding_uses_it() {
             config.pools.clear();
             Ok(())
         })
-        .expect("the pool and binding are removed");
+        .expect("the pools and bindings are removed");
     let (status, _) = client
         .call_json("DELETE", "/api/endpoints/ep_a", None)
         .await;
@@ -529,8 +613,9 @@ async fn delete_is_409_while_a_pool_or_binding_uses_it() {
 
 #[tokio::test]
 async fn endpoint_test_reports_without_touching_health() {
+    let refusing = refusing_server().await;
     let mut probe = endpoint("ep_a", "primary");
-    probe.endpoint = format!("https://127.0.0.1:{}", closed_loopback_port());
+    probe.endpoint = format!("https://{}", refusing.addr);
     probe.timeout_ms = 1000;
     let (_dir, client) = Client::new(config_with(vec![probe], vec![], vec![]));
 
@@ -562,7 +647,7 @@ async fn endpoint_test_reports_without_touching_health() {
         "the error never carries a credential"
     );
     assert!(
-        !error.contains("127.0.0.1"),
+        !error.contains(&refusing.addr.ip().to_string()),
         "the error never carries the endpoint url"
     );
 
@@ -648,11 +733,130 @@ async fn bulk_enable_disable() {
 }
 
 #[tokio::test]
+async fn a_malformed_json_body_is_a_generic_400() {
+    let (_dir, client) = Client::new(common::test_config());
+    let token = dummy_token();
+
+    // A string where an object is expected: serde's own message would quote
+    // the string back, which is exactly the reflection this maps away.
+    let mut payload = create_payload(
+        "primary",
+        "https://relay.example",
+        "cloudflare",
+        &["tunnel"],
+        &token,
+    );
+    payload["auth"] = json!(token.clone());
+
+    for (method, uri, body) in [
+        ("POST", "/api/endpoints", Some(payload)),
+        (
+            "PATCH",
+            "/api/endpoints/ep_missing",
+            Some(json!({ "auth": token.clone() })),
+        ),
+        (
+            "POST",
+            "/api/endpoints/bulk",
+            Some(json!({ "ids": token.clone(), "action": "enable" })),
+        ),
+    ] {
+        let (status, text) = client.call(method, uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {text}");
+        assert!(
+            !text.contains(&token),
+            "{method} {uri} echoes the value: {text}"
+        );
+        let body: Value = serde_json::from_str(&text).expect("the envelope is JSON");
+        assert_eq!(body["error"], "bad_request", "{method} {uri}");
+        assert_eq!(body["message"], "invalid JSON body", "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn patch_clears_allowed_origins_only_when_sent() {
+    let mut fetch = endpoint("ep_a", "primary");
+    fetch.capabilities = vec![Capability::Fetch];
+    fetch.allowed_origins = vec!["https://api.example".into()];
+    let (_dir, client) = Client::new(config_with(vec![fetch], vec![], vec![]));
+
+    let (status, _) = client
+        .call_json(
+            "PATCH",
+            "/api/endpoints/ep_a",
+            Some(json!({ "name": "renamed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        client.state.store().snapshot().endpoints[0].allowed_origins,
+        vec!["https://api.example".to_string()],
+        "an absent list keeps the stored origins"
+    );
+
+    let (status, _) = client
+        .call_json(
+            "PATCH",
+            "/api/endpoints/ep_a",
+            Some(json!({ "allowed_origins": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        client.state.store().snapshot().endpoints[0]
+            .allowed_origins
+            .is_empty(),
+        "an explicit empty list clears the origins"
+    );
+    assert!(
+        Config::load(&client.state.config_path)
+            .expect("the config is valid")
+            .endpoints[0]
+            .allowed_origins
+            .is_empty(),
+        "the clear is persisted"
+    );
+}
+
+#[tokio::test]
+async fn bulk_test_reports_missing_and_still_probes_the_rest() {
+    let refusing = refusing_server().await;
+    let mut probe = endpoint("ep_a", "alpha");
+    probe.endpoint = format!("https://{}", refusing.addr);
+    probe.timeout_ms = 1000;
+    let (_dir, client) = Client::new(config_with(vec![probe], vec![], vec![]));
+
+    let (status, body) = client
+        .call_json(
+            "POST",
+            "/api/endpoints/bulk",
+            Some(json!({ "ids": ["ep_missing", "ep_a"], "action": "test" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["id"], "ep_missing");
+    assert_eq!(results[0]["status"], "missing");
+    assert_eq!(results[0]["latency_ms"], Value::Null);
+    assert_eq!(results[1]["id"], "ep_a");
+    assert_eq!(
+        results[1]["status"], "dead",
+        "the existing endpoint is still probed"
+    );
+    assert!(
+        results[1]["latency_ms"].as_u64().is_some(),
+        "the probe ran for the id after the missing one"
+    );
+}
+
+#[tokio::test]
 async fn response_has_no_token_or_pass() {
+    let refusing = refusing_server().await;
     let token = dummy_token();
     let pass = dummy_pass();
     let mut probe = endpoint("ep_a", "alpha");
-    probe.endpoint = format!("https://127.0.0.1:{}", closed_loopback_port());
+    probe.endpoint = format!("https://{}", refusing.addr);
     probe.timeout_ms = 1000;
     let config = config_with(vec![probe, basic_endpoint("ep_b", "beta")], vec![], vec![]);
     let (_dir, client) = Client::new(config);

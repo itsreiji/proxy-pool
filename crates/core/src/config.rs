@@ -24,7 +24,12 @@ pub struct Config {
     pub bindings: Vec<BindingConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Web UI listener settings.
+///
+/// The password hash and JWT secret are write-only secrets: the manual
+/// [`fmt::Debug`] implementation redacts them so a logged config can never
+/// leak them.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WebConfig {
     pub bind: SocketAddr,
@@ -36,7 +41,29 @@ pub struct WebConfig {
     pub jwt_ttl_minutes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl fmt::Debug for WebConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebConfig")
+            .field("bind", &self.bind)
+            .field("username", &self.username)
+            .field(
+                "password_hash",
+                &self.password_hash.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "jwt_secret",
+                &self.jwt_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("jwt_ttl_minutes", &self.jwt_ttl_minutes)
+            .finish()
+    }
+}
+
+/// Proxy listener settings.
+///
+/// The password hash is a write-only secret: the manual [`fmt::Debug`]
+/// implementation redacts it so a logged config can never leak it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyConfig {
     pub bind: SocketAddr,
@@ -50,6 +77,26 @@ pub struct ProxyConfig {
     pub tls_key: Option<PathBuf>,
     pub connect_timeout_ms: u64,
     pub max_connections: usize,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("bind", &self.bind)
+            .field("http", &self.http)
+            .field("https", &self.https)
+            .field("socks5", &self.socks5)
+            .field("username", &self.username)
+            .field(
+                "password_hash",
+                &self.password_hash.as_ref().map(|_| "<redacted>"),
+            )
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("max_connections", &self.max_connections)
+            .finish()
+    }
 }
 
 /// Relay connection settings.
@@ -899,6 +946,49 @@ bind = "127.0.0.1:3333"
             "password must not be printed"
         );
         assert!(debug.contains("relay.example"), "endpoint stays visible");
+    }
+
+    #[test]
+    fn config_debug_redacts_every_secret() {
+        let mut cfg = Config::default();
+        cfg.web.password_hash = Some("dummy-web-password-hash".into());
+        cfg.web.jwt_secret = Some("dummy-web-jwt-secret".into());
+        cfg.proxy.password_hash = Some("dummy-proxy-password-hash".into());
+        cfg.relay.token = "dummy-relay-token".into();
+        cfg.relay.password = "dummy-relay-password".into();
+        cfg.endpoints = vec![test_endpoint()];
+        cfg.endpoints[0].auth = EndpointAuth::Basic {
+            user: "alice".into(),
+            pass: "dummy-endpoint-password".into(),
+        };
+
+        let debug = format!("{cfg:?}");
+        for secret in [
+            "dummy-web-password-hash",
+            "dummy-web-jwt-secret",
+            "dummy-proxy-password-hash",
+            "dummy-relay-token",
+            "dummy-relay-password",
+            "dummy-endpoint-password",
+        ] {
+            assert!(
+                !debug.contains(secret),
+                "a config secret must not be printed"
+            );
+        }
+        assert_eq!(
+            debug.matches("<redacted>").count(),
+            6,
+            "every secret is redacted"
+        );
+        assert!(
+            debug.contains("jwt_ttl_minutes"),
+            "plain fields stay visible"
+        );
+        assert!(
+            debug.contains("max_connections"),
+            "plain fields stay visible"
+        );
     }
 
     fn test_endpoint() -> EndpointConfig {

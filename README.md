@@ -14,7 +14,7 @@ M5-M7 are planned.
 
 ## Build prerequisites
 
-- Rust 1.85 or newer (Rust 2024 edition).
+- Rust 1.88 or newer (Rust 2024 edition; `jsonwebtoken` 12 requires 1.88).
 - For the web UI: the `wasm32-unknown-unknown` target and the Dioxus CLI.
 
 ```bash

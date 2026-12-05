@@ -4,57 +4,17 @@
 //! password, token or password hash exists, and never its value.
 
 use axum::{Json, Router, extract::State, routing::get};
-use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+
+/// The read-only settings DTOs, shared with the console through `core`.
+pub use proxy_pool_core::api::{
+    ProxyListenerSummary, RelaySummary, SettingsSummary, WebListenerSummary,
+};
 
 /// The settings route, mounted behind the session guard by [`crate::app`].
 pub fn router() -> Router<AppState> {
     Router::new().route("/api/settings", get(settings))
-}
-
-/// The read-only settings summary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingsSummary {
-    pub version: String,
-    /// The configured `RUST_LOG` filter, or the `info` default.
-    pub log_level: String,
-    pub web: WebListenerSummary,
-    pub proxy: ProxyListenerSummary,
-    pub relay: RelaySummary,
-}
-
-/// The web console listener.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebListenerSummary {
-    pub bind: String,
-    pub username: String,
-    /// A login is configured; the hash is never exposed.
-    pub has_password: bool,
-}
-
-/// The proxy listener.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyListenerSummary {
-    pub bind: String,
-    pub http: bool,
-    pub https: bool,
-    pub socks5: bool,
-    pub username: String,
-    /// Proxy auth is configured; the hash is never exposed.
-    pub has_password: bool,
-    pub has_tls_cert: bool,
-    pub has_tls_key: bool,
-    pub max_connections: usize,
-}
-
-/// The relay connection settings, with credentials as presence flags only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelaySummary {
-    pub enabled: bool,
-    pub has_token: bool,
-    pub has_pass: bool,
-    pub timeout_ms: u64,
 }
 
 /// `GET /api/settings`: listener summaries, log level and version.

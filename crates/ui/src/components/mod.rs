@@ -1,5 +1,10 @@
 //! Small shared pieces of the console: state blocks, badges, the theme toggle
 //! and the restart banner slot.
+//!
+//! The component functions are not rendered in unit tests (there is no SSR
+//! renderer in this workspace), so the tests that guard their output assert on
+//! the RSX source colocated here: a component that stops rendering a required
+//! piece fails its source check.
 
 use dioxus::prelude::*;
 
@@ -229,5 +234,34 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(labels.len(), 3, "each state has its own text: {labels:?}");
+
+        // The badge itself must render the label next to a decorative dot:
+        // testing `health_label` alone would stay green if the badge dropped
+        // it. The source check below fails if the label leaves the RSX.
+        let source = include_str!("mod.rs");
+        let ui = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the module has a test section");
+        let badge = ui
+            .split("pub fn HealthBadge")
+            .nth(1)
+            .expect("HealthBadge is defined");
+        let badge = badge
+            .split("/// Enabled or disabled")
+            .next()
+            .expect("the badge ends before the next component");
+        assert!(
+            badge.contains("let label = health_label(&health);"),
+            "the badge derives its text from health_label: {badge}"
+        );
+        assert!(
+            badge.contains("\"{label}\""),
+            "the badge renders the label, not only the dot: {badge}"
+        );
+        assert!(
+            badge.contains("aria_hidden: \"true\""),
+            "the dot is decorative because the text carries the status: {badge}"
+        );
     }
 }

@@ -3,13 +3,17 @@
 //! Editing and credential rotation wait for M6 with the HTTPS and SOCKS5
 //! listeners, so this page renders no edit control at all: every value is
 //! text, and the note says that changes need a restart.
+//!
+//! There is no empty state: `GET /api/settings` always returns one summary for
+//! the running daemon (a singleton, never a list), so the page has loading and
+//! error states only.
 
 use dioxus::prelude::*;
+use proxy_pool_core::api::SettingsSummary;
 
 use crate::{
     api::ApiClient,
     components::{ErrorState, LoadingState, PageHeader},
-    pages::settings::SettingsSummary,
 };
 
 /// The note shown on the page: nothing here is live.
@@ -190,7 +194,7 @@ pub fn Listeners() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pages::settings::{ProxyListenerSummary, RelaySummary, WebListenerSummary};
+    use proxy_pool_core::api::{ProxyListenerSummary, RelaySummary, WebListenerSummary};
 
     fn settings() -> SettingsSummary {
         SettingsSummary {
@@ -262,28 +266,37 @@ mod tests {
         // The page states that changes are not live.
         assert!(RESTART_NOTE.contains("restart"), "{RESTART_NOTE}");
 
-        // A source-level guard: the rendered part of the page has no form
-        // control and no mutating API call at all.
+        // A source-level guard on the RSX: the rendered part of the page opens
+        // no form control and makes no mutating API call at all.
         let source = include_str!("listeners.rs");
         let ui = source
             .split("#[cfg(test)]")
             .next()
             .expect("the page has a test module");
-        for forbidden in [
-            "<button",
-            "<input",
-            "<select",
-            "<textarea",
+        for opening in [
+            "button {",
+            "input {",
+            "select {",
+            "textarea {",
             "onsubmit",
             "onchange",
-            ".post(",
-            ".patch(",
-            ".put(",
-            ".delete(",
+            "onclick",
         ] {
             assert!(
-                !ui.contains(forbidden),
-                "the listeners page stays read-only: found {forbidden}"
+                !ui.contains(opening),
+                "the listeners page stays read-only: found the RSX opening {opening}"
+            );
+        }
+        // The only API call is the read; cloning the client is not a call.
+        assert_eq!(
+            ui.matches("api.get").count(),
+            1,
+            "the page makes exactly one API call, the read"
+        );
+        for call in ["api.post", "api.patch", "api.put", "api.delete"] {
+            assert!(
+                !ui.contains(call),
+                "the listeners page makes no mutating call: found {call}"
             );
         }
     }

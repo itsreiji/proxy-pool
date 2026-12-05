@@ -347,6 +347,53 @@ pub struct ImportReport {
     pub imported_bindings: usize,
 }
 
+/// The read-only settings summary served to the console.
+///
+/// It carries display values and presence flags only: a password hash, a JWT
+/// secret or a relay token is never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsSummary {
+    pub version: String,
+    /// The configured `RUST_LOG` filter, or the `info` default.
+    pub log_level: String,
+    pub web: WebListenerSummary,
+    pub proxy: ProxyListenerSummary,
+    pub relay: RelaySummary,
+}
+
+/// The web console listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebListenerSummary {
+    pub bind: String,
+    pub username: String,
+    /// A login is configured; the hash is never exposed.
+    pub has_password: bool,
+}
+
+/// The proxy listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyListenerSummary {
+    pub bind: String,
+    pub http: bool,
+    pub https: bool,
+    pub socks5: bool,
+    pub username: String,
+    /// Proxy auth is configured; the hash is never exposed.
+    pub has_password: bool,
+    pub has_tls_cert: bool,
+    pub has_tls_key: bool,
+    pub max_connections: usize,
+}
+
+/// The relay connection settings, with credentials as presence flags only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaySummary {
+    pub enabled: bool,
+    pub has_token: bool,
+    pub has_pass: bool,
+    pub timeout_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
@@ -403,6 +450,35 @@ mod tests {
             client: "*".into(),
             pool_ids: vec!["pool_0123456789abcdef".into()],
             allow_legacy_fallback: true,
+        }
+    }
+
+    fn test_settings() -> SettingsSummary {
+        SettingsSummary {
+            version: "0.1.0".into(),
+            log_level: "info".into(),
+            web: WebListenerSummary {
+                bind: "127.0.0.1:8787".into(),
+                username: "operator".into(),
+                has_password: true,
+            },
+            proxy: ProxyListenerSummary {
+                bind: "127.0.0.1:8080".into(),
+                http: true,
+                https: false,
+                socks5: false,
+                username: "proxy-user".into(),
+                has_password: true,
+                has_tls_cert: true,
+                has_tls_key: false,
+                max_connections: 512,
+            },
+            relay: RelaySummary {
+                enabled: true,
+                has_token: true,
+                has_pass: false,
+                timeout_ms: 30_000,
+            },
         }
     }
 
@@ -636,6 +712,7 @@ mod tests {
             imported_pools: 2,
             imported_bindings: 3,
         });
+        roundtrip(&test_settings());
         roundtrip(&DeployVercelRequest {
             project: "demo".into(),
             origins: vec!["https://api.example".into()],
@@ -745,5 +822,42 @@ mod tests {
     #[test]
     fn export_options_default_to_no_secrets() {
         assert!(!ExportOptions::default().include_secrets);
+    }
+
+    #[test]
+    fn settings_summary_wire_shape_is_stable() {
+        // The server and the console share this type, but the wire keys are a
+        // contract with any other client too: a rename is a breaking change,
+        // not an internal refactor.
+        let value = serde_json::to_value(test_settings()).expect("the settings summary serializes");
+        for key in ["version", "log_level", "web", "proxy", "relay"] {
+            assert!(value.get(key).is_some(), "missing top-level key {key}");
+        }
+        for key in ["bind", "username", "has_password"] {
+            assert!(value["web"].get(key).is_some(), "missing web key {key}");
+        }
+        for key in [
+            "bind",
+            "http",
+            "https",
+            "socks5",
+            "username",
+            "has_password",
+            "has_tls_cert",
+            "has_tls_key",
+            "max_connections",
+        ] {
+            assert!(value["proxy"].get(key).is_some(), "missing proxy key {key}");
+        }
+        for key in ["enabled", "has_token", "has_pass", "timeout_ms"] {
+            assert!(value["relay"].get(key).is_some(), "missing relay key {key}");
+        }
+        let text = value.to_string();
+        for forbidden in ["password_hash", "jwt_secret", "\"token\":", "\"password\":"] {
+            assert!(
+                !text.contains(forbidden),
+                "the summary never carries a secret field: {forbidden}"
+            );
+        }
     }
 }

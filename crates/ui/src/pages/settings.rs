@@ -3,62 +3,23 @@
 //! Export is redacted by default. Including secrets takes two explicit
 //! choices (include, then confirm) because the exported TOML carries every
 //! token, password and the JWT secret in plain text.
+//!
+//! The confirmed export is shown in a read-only textarea rather than offered
+//! as a download: the workspace's web-sys features have no `Blob`, `Url` or
+//! anchor API, so a download would need a Cargo change. The text lives only in
+//! this page's memory, is cleared when the choices change or a new export
+//! starts, and is never persisted.
+//!
+//! There is no empty state: `GET /api/settings` returns one summary for the
+//! running daemon (a singleton), so the page has loading and error states.
 
 use dioxus::prelude::*;
-use proxy_pool_core::api::ImportReport;
-use serde::Deserialize;
+use proxy_pool_core::api::{ImportReport, SettingsSummary};
 
 use crate::{
     api::ApiClient,
     components::{ErrorState, LoadingState, PageHeader, ThemeToggle, mark_restart_needed},
 };
-
-/// The `/api/settings` response, mirrored for the console.
-///
-/// The server's summary is not a `core` DTO yet, so the console mirrors its
-/// wire shape here. Every field is a display value or a presence flag: no
-/// secret value is ever part of it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-pub struct SettingsSummary {
-    pub version: String,
-    pub log_level: String,
-    pub web: WebListenerSummary,
-    pub proxy: ProxyListenerSummary,
-    pub relay: RelaySummary,
-}
-
-/// The web console listener.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-pub struct WebListenerSummary {
-    pub bind: String,
-    pub username: String,
-    /// A login is configured; the hash is never sent.
-    pub has_password: bool,
-}
-
-/// The proxy listener.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-pub struct ProxyListenerSummary {
-    pub bind: String,
-    pub http: bool,
-    pub https: bool,
-    pub socks5: bool,
-    pub username: String,
-    /// Proxy auth is configured; the hash is never sent.
-    pub has_password: bool,
-    pub has_tls_cert: bool,
-    pub has_tls_key: bool,
-    pub max_connections: usize,
-}
-
-/// The relay connection settings, credentials as presence flags only.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-pub struct RelaySummary {
-    pub enabled: bool,
-    pub has_token: bool,
-    pub has_pass: bool,
-    pub timeout_ms: u64,
-}
 
 /// What one export will do with the current choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +64,36 @@ pub fn export_plan(include_secrets: bool, confirmed: bool) -> ExportPlan {
 /// The warning shown before an export can include secrets.
 pub const EXPORT_SECRETS_WARNING: &str = "This export includes every token, password and the JWT secret in plain text. Anyone who reads the file can use them. Confirm only if you will store it safely.";
 
-/// The import hint: what is merged and what is never imported.
-pub const IMPORT_HINT: &str = "Paste a proxy-pool TOML export. Endpoints, pools and bindings are merged by id and a conflicting id is refused. Secrets are never imported implicitly; re-enter credentials after the import.";
+/// The import hint: what is merged and what must already be present.
+pub const IMPORT_HINT: &str = "Paste a proxy-pool TOML export. Endpoints, pools and bindings are merged by id and a conflicting id is refused. Every imported endpoint must already carry its token or user and password: a redacted export is refused, so fill the credentials into the TOML before importing.";
+
+/// What the export section shows for the current choices.
+///
+/// One value decides the warning, the button and the request, so the rendered
+/// section and the request cannot disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportView {
+    pub plan: ExportPlan,
+    /// The warning to render, when secrets are in play.
+    pub warning: Option<&'static str>,
+    pub button_label: &'static str,
+    pub button_enabled: bool,
+}
+
+/// Builds the export view from the two choices and the in-flight state.
+pub fn export_view(include_secrets: bool, confirmed: bool, exporting: bool) -> ExportView {
+    let plan = export_plan(include_secrets, confirmed);
+    ExportView {
+        plan,
+        warning: include_secrets.then_some(EXPORT_SECRETS_WARNING),
+        button_label: if exporting {
+            "Exporting..."
+        } else {
+            plan.button_label()
+        },
+        button_enabled: !exporting && plan.ready(),
+    }
+}
 
 /// `/settings`.
 #[component]
@@ -129,15 +118,19 @@ pub fn Settings() -> Element {
 
     let api_for_export = api.clone();
     let export = move |_| {
-        let plan = export_plan(include_secrets(), confirmed());
-        if !plan.ready() || exporting() {
+        let view = export_view(include_secrets(), confirmed(), exporting());
+        if !view.button_enabled {
             return;
         }
+        let include_secrets = view.plan.include_secrets();
         exporting.set(true);
         export_error.set(None);
+        // A new request invalidates the previous text: a failed second export
+        // must not leave stale TOML next to its error.
+        export_text.set(None);
         let api = api_for_export.clone();
         spawn(async move {
-            match api.export(plan.include_secrets()).await {
+            match api.export(include_secrets).await {
                 Ok(text) => export_text.set(Some(text)),
                 Err(error) => export_error.set(Some(error.to_string())),
             }
@@ -175,7 +168,7 @@ pub fn Settings() -> Element {
         });
     };
 
-    let plan = export_plan(include_secrets(), confirmed());
+    let view = export_view(include_secrets(), confirmed(), exporting());
     rsx! {
         section { class: "page",
             PageHeader {
@@ -247,8 +240,8 @@ pub fn Settings() -> Element {
                         }
                         span { "Include secrets" }
                     }
-                    if include_secrets() {
-                        p { class: "field-error", role: "alert", "{EXPORT_SECRETS_WARNING}" }
+                    if let Some(warning) = view.warning {
+                        p { class: "field-error", role: "alert", "{warning}" }
                         label { class: "check",
                             input {
                                 r#type: "checkbox",
@@ -265,9 +258,9 @@ pub fn Settings() -> Element {
                         button {
                             r#type: "button",
                             class: "button",
-                            disabled: exporting() || !plan.ready(),
+                            disabled: !view.button_enabled,
                             onclick: export,
-                            if exporting() { "Exporting..." } else { "{plan.button_label()}" }
+                            "{view.button_label}"
                         }
                     }
                     if let Some(error) = export_error() {
@@ -330,9 +323,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_settings_mirror_reads_the_server_shape() {
+    fn the_import_hint_matches_the_server() {
+        // The server refuses an import when any endpoint lacks credentials, so
+        // the hint must not suggest that secrets can be filled in afterwards.
+        let hint = IMPORT_HINT.to_lowercase();
+        assert!(
+            hint.contains("already carry"),
+            "the hint says the TOML must carry credentials: {IMPORT_HINT}"
+        );
+        assert!(hint.contains("token"), "{IMPORT_HINT}");
+        assert!(hint.contains("refused"), "{IMPORT_HINT}");
+        assert!(
+            !hint.contains("re-enter credentials after"),
+            "the server rejects credential-less endpoints, so the hint cannot promise a later step: {IMPORT_HINT}"
+        );
+    }
+
+    #[test]
+    fn the_settings_summary_reads_the_server_shape() {
         // The exact wire shape of `GET /api/settings`: snake_case keys and
-        // presence flags only.
+        // presence flags only. The DTO is shared with the server through
+        // `core`, so a server rename breaks this parse and the core roundtrip.
         let json = r#"{
             "version": "0.1.0",
             "log_level": "info",
@@ -389,6 +400,94 @@ mod tests {
         assert_eq!(
             ExportPlan::WithSecrets.button_label(),
             "Export with secrets"
+        );
+
+        // The rendered section is built from the same view: the warning is
+        // shown whenever secrets are in play, the button follows ready(), and
+        // an in-flight export cannot run twice.
+        let view = export_view(false, false, false);
+        assert_eq!(view.warning, None);
+        assert!(view.button_enabled);
+        assert!(!view.plan.include_secrets());
+
+        let view = export_view(true, false, false);
+        assert_eq!(
+            view.warning,
+            Some(EXPORT_SECRETS_WARNING),
+            "the warning precedes the confirmation"
+        );
+        assert!(!view.button_enabled, "an unconfirmed export cannot run");
+        assert!(!view.plan.include_secrets());
+
+        let view = export_view(true, true, false);
+        assert_eq!(
+            view.warning,
+            Some(EXPORT_SECRETS_WARNING),
+            "the warning stays visible after confirming"
+        );
+        assert!(view.button_enabled);
+        assert!(view.plan.include_secrets());
+
+        let view = export_view(true, true, true);
+        assert!(!view.button_enabled, "an export in flight cannot run twice");
+        assert_eq!(view.button_label, "Exporting...");
+
+        // The RSX and the handler must consume the view. Removing the warning
+        // paragraph, dropping the disable, or requesting secrets without the
+        // confirmation each fails one of these checks.
+        let source = include_str!("settings.rs");
+        let ui = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the page has a test section");
+        assert!(
+            ui.contains("if let Some(warning) = view.warning"),
+            "the warning paragraph is rendered from the view"
+        );
+        let warning_block = ui
+            .split("if let Some(warning) = view.warning")
+            .nth(1)
+            .expect("the warning is rendered");
+        let warning_block = &warning_block[..warning_block.len().min(240)];
+        assert!(
+            warning_block.contains("p {") && warning_block.contains("\"{warning}\""),
+            "the warning text itself is rendered, not only computed: {warning_block}"
+        );
+        assert!(
+            ui.contains("disabled: !view.button_enabled"),
+            "the button is disabled exactly when the view says so"
+        );
+        let handler = ui
+            .split("let export = move |_| {")
+            .nth(1)
+            .expect("the export handler exists");
+        let handler = handler
+            .split("spawn(async move")
+            .next()
+            .expect("the handler spawns the request");
+        assert!(
+            handler.contains("if !view.button_enabled"),
+            "the handler refuses what the button disables"
+        );
+        assert!(
+            handler.contains("export_text.set(None);"),
+            "a new export clears the previous text before the request"
+        );
+        assert!(
+            ui.contains("let include_secrets = view.plan.include_secrets();"),
+            "the request takes the confirmed plan, not the raw checkbox"
+        );
+        assert!(
+            ui.contains("api.export(include_secrets)"),
+            "the request uses the confirmed value"
+        );
+        assert!(
+            !ui.contains("api.export(true)"),
+            "secrets are never requested unconditionally"
+        );
+        assert!(
+            !ui.contains("api.export(include_secrets())"),
+            "the raw include checkbox never drives the request"
         );
     }
 }

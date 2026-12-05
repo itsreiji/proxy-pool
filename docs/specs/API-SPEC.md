@@ -341,7 +341,7 @@ client-side rendering has no SSR benefit, and REST is testable with
 
 - `POST /api/login` takes `{username, password}`, compares `[web].username`
   in constant time and verifies `[web].password_hash` with Argon2id.
-- On success it sets a `proxy_pool_session` cookie: an HS256 JWT with `sub`,
+- On success it sets a `pp_session` cookie: an HS256 JWT with `sub`,
   `iat` and `exp`, `HttpOnly`, `SameSite=Strict`, `Path=/`, TTL
   `jwt_ttl_minutes` (default 720). `POST /api/logout` clears it.
 - `[web].jwt_secret` is generated on first start when absent and persisted

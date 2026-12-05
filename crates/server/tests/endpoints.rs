@@ -276,6 +276,22 @@ async fn list_filters_and_never_returns_secrets() {
 }
 
 #[tokio::test]
+async fn duplicate_query_parameters_are_a_generic_400() {
+    let (_dir, client) = Client::new(common::test_config());
+    let (status, text) = client
+        .call("GET", "/api/endpoints?q=first-value&q=second-value", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_str(&text).expect("the envelope is JSON");
+    assert_eq!(body["error"], "bad_request");
+    assert_eq!(body["message"], "invalid query parameters");
+    assert!(
+        !text.contains("first-value") && !text.contains("second-value"),
+        "the values are never echoed: {text}"
+    );
+}
+
+#[tokio::test]
 async fn create_validates_like_the_cli() {
     let (_dir, client) = Client::new(common::test_config());
     let token = dummy_token();

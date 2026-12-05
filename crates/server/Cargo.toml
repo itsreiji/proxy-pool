@@ -20,7 +20,6 @@ proxy-pool-deploy.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }
-tower-http.workspace = true
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 rand.workspace = true
 url.workspace = true

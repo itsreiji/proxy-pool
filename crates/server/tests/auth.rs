@@ -216,6 +216,32 @@ async fn wrong_password_is_401_without_detail() {
 }
 
 #[tokio::test]
+async fn a_wrongly_typed_password_is_a_generic_400_without_the_value() {
+    let (_dir, client) = Client::authed();
+    let value = "dummy-typed-credential";
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::HOST, HOST)
+        .body(Body::from(
+            serde_json::json!({ "username": USERNAME, "password": [value] }).to_string(),
+        ))
+        .expect("a login request");
+
+    let response = client.send(request).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let text = body_text(response).await;
+    let body: serde_json::Value = serde_json::from_str(&text).expect("the envelope is JSON");
+    assert_eq!(body["error"], "bad_request");
+    assert_eq!(body["message"], "invalid JSON body");
+    assert!(
+        !text.contains(value),
+        "the submitted value is never echoed: {text}"
+    );
+}
+
+#[tokio::test]
 async fn five_failures_then_429_with_retry_after() {
     let (_dir, client) = Client::authed();
 

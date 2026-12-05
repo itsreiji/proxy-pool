@@ -178,7 +178,9 @@ Symptom: `run` refuses `--bind 0.0.0.0:...` without a password. Set a proxy pass
 
 ## Traffic inspection
 
-Planned (M6): active connections (client, target, pool, endpoint, bytes, duration) and a filterable, redacted log view with text download, plus the traffic card in the web UI (M5). Today use `RUST_LOG=debug` and the CONNECT and tunnel-close lines.
+Shipped (M5): the traffic card in the web UI, with overall totals plus per-endpoint attempts, successes, failures, in-flight and latency. Pool subtotals, byte columns and removed-endpoint rows are Planned (M6).
+
+Planned (M6): active connections (client, target, pool, endpoint, bytes, duration) and a filterable, redacted log view with text download. Today use `RUST_LOG=debug` and the CONNECT and tunnel-close lines.
 
 ## Backup
 

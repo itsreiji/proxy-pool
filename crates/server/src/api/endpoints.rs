@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
     routing::{get, patch, post},
 };
@@ -27,7 +27,10 @@ use proxy_pool_transport::health::probe_health;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{ApiError, AppState, extract::ApiJson};
+use crate::{
+    ApiError, AppState,
+    extract::{ApiJson, ApiQuery},
+};
 
 /// The endpoint routes, mounted behind the session guard by [`crate::app`].
 pub fn router() -> Router<AppState> {
@@ -61,7 +64,7 @@ enum Sort {
 /// `GET /api/endpoints`: the registry rows, filtered and sorted.
 async fn list(
     State(state): State<AppState>,
-    Query(query): Query<ListQuery>,
+    ApiQuery(query): ApiQuery<ListQuery>,
 ) -> Result<Json<Vec<EndpointSummary>>, ApiError> {
     let kind = query.kind.as_deref().map(parse_kind).transpose()?;
     let enabled = query.enabled.as_deref().map(parse_enabled).transpose()?;

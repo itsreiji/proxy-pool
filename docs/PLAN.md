@@ -109,30 +109,34 @@ proxy-pool/
     transport/              # RelayTransport trait, WsTunnel, FetchRelay, worker protocol
     proxy/                  # HTTP/HTTPS/SOCKS5 listeners, auth, connection limits
     worker/                 # Cloudflare/Vercel deploy APIs + Worker templates
-    server/                 # axum + dioxus-fullstack: server functions, JWT, pools, traffic, logs
+    server/                 # axum JSON REST API: JWT, pools, traffic, logs
     ui/                     # Dioxus web app (RSX), rendered to the DOM via WASM
     cli/                    # binary: run/check/deploy/pool/status/import
   docs/
 ```
 
 Dependencies (candidates): `tokio`, `hyper` + `hyper-util`, `tokio-tungstenite`,
-`rustls` + `tokio-rustls`, `axum`, `dioxus` + `dioxus-fullstack` +
+`rustls` + `tokio-rustls`, `axum`, `dioxus` +
 `dioxus-router`, `jsonwebtoken` (or `josekit`), `argon2`,
 `serde` + `toml`, `clap`, `tracing` + `tracing-subscriber`, `dashmap` /
 `arc-swap`, `subtle`, `rand`, `uuid`.
 
 ### 4.2 UI stack: Dioxus web, client-side rendering (decided)
 
-The web UI is a Dioxus app (`dioxus`, web/fullstack target) served by the same
-axum server through `dioxus-fullstack`. The UI is written in Rust (RSX), so
+The web UI is a Dioxus app (`dioxus`, web target) served as a static WASM
+bundle by the same axum server. `dioxus-fullstack` is not used: with
+client-side rendering there is no SSR benefit, and a plain JSON REST API is
+testable without a Dioxus runtime. The UI is written in Rust (RSX), so
 request/response types for pools, endpoints, traffic and deploy forms live
 once in `core` and are shared by the server and the UI; there is no separate
 JS contract. The UI is a WASM bundle rendered to the DOM in the browser.
 
 - `ui/` holds the Dioxus app and routes: login, proxy pools, endpoint detail,
-  listeners & credentials, bindings, settings.
-- `server/` mounts the Dioxus fullstack router on axum and exposes the API as
-  server functions plus the plain HTTP endpoints the CLI uses.
+  listeners & credentials, bindings, settings. It talks to the server with
+  `gloo-net`.
+- `server/` serves the bundle and exposes a plain JSON REST API under `/api`
+  on axum (the same API the CLI uses); it does not mount a Dioxus fullstack
+  router.
 - Styling is HTML/CSS in Dioxus; keep the visual language of magpie's pools
   page (tables, cards, dialogs).
 - Build uses the Dioxus CLI (`dx serve` for development, `dx build --release`
@@ -142,10 +146,10 @@ JS contract. The UI is a WASM bundle rendered to the DOM in the browser.
   components could later power a desktop build (WebKitGTK on Linux) without a
   rewrite.
 - Rendering mode: client-side rendering (CSR). The browser loads the WASM
-  bundle, renders the app, and fetches data from the API server functions;
-  the axum server does not render HTML for the app (no SSR, no hydration).
-  This keeps one build target for the UI and suits an admin panel behind a
-  login, where SEO is irrelevant.
+  bundle, renders the app, and fetches data from the JSON API; the axum
+  server does not render HTML for the app (no SSR, no hydration). This keeps
+  one build target for the UI and suits an admin panel behind a login, where
+  SEO is irrelevant.
 
 ### 4.3 Data model (core)
 

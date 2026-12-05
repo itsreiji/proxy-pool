@@ -21,7 +21,6 @@ proxy-pool-core = { path = "crates/core" }
 proxy-pool-proxy = { path = "crates/proxy" }
 proxy-pool-transport = { path = "crates/transport" }
 proxy-pool-server = { path = "crates/server" }
-proxy-pool-ui = { path = "crates/ui" }
 proxy-pool-deploy = { path = "crates/deploy" }
 tokio = { version = "1.54", features = ["full"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
@@ -48,7 +47,6 @@ url = "2.5"
 tempfile = "3.27"
 axum = "0.8.9"
 tower = "0.5.3"
-tower-http = "0.7.1"
 jsonwebtoken = "12.0.0"
 include_dir = "0.7.4"
 dioxus = "0.7.10"

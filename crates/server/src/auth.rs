@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
-use crate::{ApiError, AppState, rate_limit::RateLimiter, state::ConfigStore};
+use crate::{ApiError, AppState, extract::ApiJson, rate_limit::RateLimiter, state::ConfigStore};
 
 /// The session cookie name.
 pub const COOKIE_NAME: &str = "pp_session";
@@ -350,7 +350,7 @@ pub async fn require_session(
 pub async fn login(
     State(state): State<AppState>,
     peer: ClientIp,
-    Json(request): Json<LoginRequest>,
+    ApiJson(request): ApiJson<LoginRequest>,
 ) -> Result<Response, ApiError> {
     let auth = &state.auth;
     let Some(hash) = auth.password_hash.as_deref() else {

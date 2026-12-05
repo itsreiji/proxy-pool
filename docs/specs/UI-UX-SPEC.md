@@ -24,9 +24,9 @@ M5 delivered with these deviations from the target spec:
 - Bulk selection and sort controls are not in the UI (the server endpoints
   exist); filters are search plus enabled.
 - The end-to-end route test is deferred to M6.
-- The shipped CSS has one 600px breakpoint and horizontally scrollable
-  tables; the sticky name column and 44px tap targets described below are
-  not shipped.
+- The shipped CSS has one 600px breakpoint, horizontally scrollable tables
+  and the 44px tap targets described below; the sticky name column is not
+  shipped.
 
 ## Principles inherited from DESIGN.md
 

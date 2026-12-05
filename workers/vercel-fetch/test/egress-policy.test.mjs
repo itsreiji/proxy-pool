@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns";
 import net from "node:net";
-import { createPinnedLookup, open, resolve } from "../src/egress.js";
+import { createPinnedLookup, normalizeAddress, open, peerAllowed, resolve } from "../src/egress.js";
 
 const HOST = "api.example";
 const MESSAGE = "egress connection failed";
@@ -49,6 +49,15 @@ test("a second lookup never re-resolves a rebound name", async (t) => {
   assert.deepEqual(first.address, [{ address: "8.8.8.8", family: 4 }]);
   assert.deepEqual(second.address, [{ address: "8.8.8.8", family: 4 }]);
   assert.equal(resolver.mock.callCount(), 0);
+});
+
+test("peer membership is not equality with the first pinned address", () => {
+  assert.equal(normalizeAddress("::ffff:8.8.8.8"), "8.8.8.8");
+  assert.equal(normalizeAddress("::ffff:7f00:1"), "127.0.0.1");
+  assert.equal(peerAllowed("2606:4700::1111", ["8.8.8.8", "2606:4700::1111"]), true);
+  assert.equal(peerAllowed("::ffff:127.0.0.1", ["8.8.8.8", "127.0.0.1"]), true);
+  assert.equal(peerAllowed("1.1.1.1", ["8.8.8.8", "2606:4700::1111"]), false);
+  assert.equal(peerAllowed(undefined, ["8.8.8.8", "2606:4700::1111"]), false);
 });
 
 test("pinned-but-private address refused", async (t) => {

@@ -49,11 +49,16 @@ async function serve(t, { cert = CERT, key = KEY, onRequest = (socket) => reply(
     socket.on("data", (chunk) => {
       state.bytes += chunk.length;
       buffer += chunk.toString("latin1");
-      const end = buffer.indexOf("\r\n\r\n");
-      if (end === -1 || socket.requestSeen) return;
-      socket.requestSeen = true;
-      state.requests.push(buffer.slice(0, end));
-      onRequest(socket);
+      // Count every request head, including a second pipelined request that a
+      // single-use regression would send on the same connection.
+      for (;;) {
+        const end = buffer.indexOf("\r\n\r\n");
+        if (end === -1) break;
+        const head = buffer.slice(0, end);
+        buffer = buffer.slice(end + 4);
+        state.requests.push(head);
+        onRequest(socket, head);
+      }
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -62,6 +67,17 @@ async function serve(t, { cert = CERT, key = KEY, onRequest = (socket) => reply(
     return new Promise((resolve) => server.close(resolve));
   });
   return { port: server.address().port, state };
+}
+
+// Settles either way and returns the channel when a fail-open mutation lets
+// open resolve, so the test can close it and fail on an assertion instead of
+// leaking a live socket that would hang the runner.
+async function settle(promise) {
+  try {
+    return { channel: await promise, error: null };
+  } catch (error) {
+    return { channel: null, error };
+  }
 }
 
 async function waitFor(predicate, ms = 5000) {
@@ -118,10 +134,10 @@ test("pins the lookup, sets SNI explicitly and closes after one exchange", async
 test("rejects a certificate issued for another host", async (t) => {
   const { sockets } = trust(t);
   const server = await serve(t, { cert: OTHER_CERT, key: OTHER_KEY });
-  await assert.rejects(
-    open({ hostname: HOST, port: server.port, addresses: ["127.0.0.1"] }),
-    (error) => error.message === MESSAGE && error.code === "ERR_TLS_CERT_ALTNAME_INVALID",
-  );
+  const { channel, error } = await settle(open({ hostname: HOST, port: server.port, addresses: ["127.0.0.1"] }));
+  channel?.close();
+  assert.equal(error?.message, MESSAGE);
+  assert.equal(error?.code, "ERR_TLS_CERT_ALTNAME_INVALID");
   assert.equal(sockets[0].destroyed, true);
   assert.equal(server.state.bytes, 0);
   assert.equal(server.state.requests.length, 0);
@@ -133,7 +149,9 @@ test("destroys a connection whose peer is not the pinned address before any requ
   const original = net.connect;
   t.mock.method(net, "connect", (options, ...rest) => original({ ...options, host: "127.0.0.1" }, ...rest));
 
-  await assert.rejects(open({ hostname: HOST, port: server.port, addresses: ["8.8.8.8"] }), (error) => error.message === MESSAGE);
+  const { channel, error } = await settle(open({ hostname: HOST, port: server.port, addresses: ["8.8.8.8"] }));
+  channel?.close();
+  assert.equal(error?.message, MESSAGE);
   assert.equal(sockets[0].destroyed, true);
   assert.equal(server.state.bytes, 0);
   assert.equal(server.state.requests.length, 0);
@@ -149,7 +167,9 @@ test("fails closed when the peer address is unavailable", async (t) => {
   });
   const server = await serve(t);
 
-  await assert.rejects(open({ hostname: HOST, port: server.port, addresses: ["127.0.0.1"] }), (error) => error.message === MESSAGE);
+  const { channel, error } = await settle(open({ hostname: HOST, port: server.port, addresses: ["127.0.0.1"] }));
+  channel?.close();
+  assert.equal(error?.message, MESSAGE);
   assert.equal(secure.destroyed, true);
   assert.equal(server.state.bytes, 0);
   assert.equal(server.state.requests.length, 0);
@@ -163,14 +183,22 @@ test("matches IPv4-mapped peers and pinned addresses by set membership", async (
   const channels = [];
   t.after(() => channels.forEach((channel) => channel.close()));
   t.mock.method(net, "connect", (options, ...rest) => original({ ...options, host: dial }, ...rest));
-  for (const [pinned, target, closed] of [["127.0.0.1", "::ffff:127.0.0.1", 1], ["::ffff:127.0.0.1", "127.0.0.1", 2]]) {
+  // The peer is never the first pinned entry, so equality with addresses[0]
+  // cannot pass: only real set membership (after mapped-IPv6 normalization) can.
+  let closed = 0;
+  for (const [pinned, target] of [
+    [["8.8.8.8", "127.0.0.1"], "127.0.0.1"],
+    [["8.8.8.8", "::ffff:127.0.0.1"], "127.0.0.1"],
+    [["8.8.8.8", "127.0.0.1"], "::ffff:127.0.0.1"],
+  ]) {
     dial = target;
-    const channel = await open({ hostname: HOST, port: server.port, addresses: [pinned] });
+    const channel = await open({ hostname: HOST, port: server.port, addresses: pinned });
     channels.push(channel);
     const response = await channel.send(request(server.port));
     assert.equal(response.status, 200);
     await response.body.cancel();
     channel.close();
+    closed++;
     await waitFor(() => server.state.closed === closed);
   }
 });
@@ -197,13 +225,45 @@ test("passes an origin redirect through unchanged without a second request", asy
 
 test("permits exactly one request per connection", async (t) => {
   trust(t);
-  const server = await serve(t);
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  const server = await serve(t, {
+    onRequest: (socket) => {
+      if (socket.responded) return;
+      socket.responded = true;
+      socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\none-\r\n");
+      released.then(() => socket.write("3\r\ntwo\r\n0\r\n\r\n"));
+    },
+  });
   const channel = await open({ hostname: HOST, port: server.port, addresses: ["127.0.0.1"] });
+  t.after(() => channel.close());
   const response = await channel.send(request(server.port));
-  await new Response(response.body).text();
-  await assert.rejects(channel.send(request(server.port)), (error) => error.message === MESSAGE);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const first = await reader.read();
+  assert.equal(decoder.decode(first.value), "one-");
+
+  // The first exchange is still open, so a rejection here can only come from
+  // the single-use guard, not from a dead socket.
+  let timer;
+  await assert.rejects(
+    Promise.race([
+      channel.send(request(server.port)),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("second send neither resolved nor rejected")), 1000); }),
+    ]),
+    (error) => error.message === MESSAGE,
+  ).finally(() => clearTimeout(timer));
+
+  release();
+  let rest = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    rest += decoder.decode(value);
+  }
+  assert.equal(rest, "two");
   assert.equal(server.state.requests.length, 1);
-  channel.close();
+  assert.match(server.state.requests[0], /connection: close/i);
 });
 
 test("abort stops setup before dialing and closes an exchange in flight", async (t) => {

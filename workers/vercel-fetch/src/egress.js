@@ -185,8 +185,17 @@ function secured(socket, signal) {
 }
 
 // Pinned dial, explicit SNI, default hostname verification, then a peer check
-// before the channel exists. `addresses` must already be public-validated by
-// the caller; this function only refuses non-IP entries and non-members.
+// before the channel exists.
+//
+// `addresses` is trusted to be public-only, deliberately, and there is exactly
+// one policy source for that: `handleFetch` rejects the request with
+// `addresses.every(publicAddress)` before it calls `open`
+// (workers/fetch-relay/src/index.js), and `resolve` above applies the same
+// `publicAddress` check so a private answer never becomes a pin. `open` only
+// refuses non-IP entries and peers outside the pinned set. Repeating the
+// classification here would duplicate the policy and could diverge from it;
+// loopback TLS fixtures cannot satisfy the public gate, so a second copy would
+// also be untestable without a test-only bypass of the security check.
 export async function open({ hostname, port, addresses, signal } = {}) {
   if (signal?.aborted) throw failure();
   let raw;

@@ -175,7 +175,7 @@ until each check is actually run.
 
 | Date | Browser | Check | Result | Notes |
 | ---- | ------- | ----- | ------ | ----- |
-|      |         |       |        |       |
+| 2026-12-05 | none available | click-through attempt | NOT RUN | The web console was started (`--features embedded-ui`, `/healthz` 200) but no browser could be launched: no Chrome/Chromium is installed in this environment. The checklist stays unrun; install a browser or enable Playwright Chromium to fill it |
 
 ### antislop Delivery Gate (M5)
 

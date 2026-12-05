@@ -1,9 +1,87 @@
-//! Small shared pieces of the console: state blocks, the theme toggle and the
-//! restart banner slot.
+//! Small shared pieces of the console: state blocks, badges, the theme toggle
+//! and the restart banner slot.
 
 use dioxus::prelude::*;
 
 use crate::app::Theme;
+
+/// The tone of a badge. Color is never the only signal: every badge has text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    #[default]
+    Neutral,
+    Accent,
+    Warn,
+    Danger,
+    Ok,
+}
+
+impl Tone {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Neutral => "badge--neutral",
+            Self::Accent => "badge--accent",
+            Self::Warn => "badge--warn",
+            Self::Danger => "badge--danger",
+            Self::Ok => "badge--ok",
+        }
+    }
+}
+
+/// A small text pill.
+#[component]
+pub fn Badge(label: String, tone: Tone) -> Element {
+    let tone = tone.class();
+    rsx! {
+        span { class: "badge {tone}", "{label}" }
+    }
+}
+
+/// A health status: the dot is decorative, the text carries the status.
+#[component]
+pub fn HealthBadge(health: String) -> Element {
+    let (class, label) = match health.as_str() {
+        "healthy" => ("status--healthy", "Healthy"),
+        "dead" => ("status--dead", "Dead"),
+        _ => ("status--unknown", "Unknown"),
+    };
+    rsx! {
+        span { class: "status {class}",
+            span { class: "status__dot", aria_hidden: "true" }
+            "{label}"
+        }
+    }
+}
+
+/// Enabled or disabled, always as text.
+#[component]
+pub fn EnabledBadge(enabled: bool) -> Element {
+    rsx! {
+        Badge {
+            label: if enabled { "Enabled".to_string() } else { "Disabled".to_string() },
+            tone: if enabled { Tone::Ok } else { Tone::Neutral },
+        }
+    }
+}
+
+/// A test outcome: `healthy`, `dead`, `skipped`, `missing`, `error`, `enabled`
+/// or `disabled`.
+#[component]
+pub fn StatusBadge(status: String) -> Element {
+    let (label, tone) = match status.as_str() {
+        "healthy" => ("Healthy", Tone::Ok),
+        "dead" => ("Dead", Tone::Danger),
+        "missing" => ("Missing", Tone::Warn),
+        "skipped" => ("Skipped", Tone::Neutral),
+        "error" => ("Error", Tone::Danger),
+        "enabled" => ("Enabled", Tone::Ok),
+        "disabled" => ("Disabled", Tone::Neutral),
+        _ => ("Unknown", Tone::Neutral),
+    };
+    rsx! {
+        Badge { label: label.to_string(), tone }
+    }
+}
 
 /// A page title row: the heading and an optional one-line explanation.
 #[component]

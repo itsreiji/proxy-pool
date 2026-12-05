@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use crate::{
     api::ApiClient,
     components::{ErrorState, LoadingState, RestartBanner, ThemeToggle},
-    pages::{Bindings, EndpointDetail, Home, Listeners, Login, Settings},
+    pages::{Bindings, EndpointDetail, Listeners, Login, Pools, Settings},
 };
 
 /// The console's routes.
@@ -17,7 +17,7 @@ pub enum Route {
     #[route("/login")]
     Login {},
     #[layout(Shell)]
-        #[route("/")]
+        #[route("/", Pools)]
         Home {},
         #[route("/endpoints/:id")]
         EndpointDetail { id: String },

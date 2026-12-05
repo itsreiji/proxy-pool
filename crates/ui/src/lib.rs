@@ -9,4 +9,5 @@ pub mod api;
 #[allow(unreachable_code)]
 pub mod app;
 pub mod components;
+pub mod dialogs;
 pub mod pages;

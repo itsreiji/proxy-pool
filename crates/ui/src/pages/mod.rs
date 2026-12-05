@@ -1,23 +1,14 @@
 //! The routed pages.
 
 pub mod login;
+pub mod pools;
 
 pub use login::Login;
+pub use pools::Pools;
 
 use dioxus::prelude::*;
 
 use crate::components::{EmptyState, PageHeader};
-
-/// `/`: pools, endpoints and bindings.
-#[component]
-pub fn Home() -> Element {
-    rsx! {
-        section { class: "page",
-            PageHeader { title: "Pools" }
-            EmptyState { message: "The pools view is not built yet. Endpoints, pools and bindings will appear here." }
-        }
-    }
-}
 
 /// `/endpoints/:id`: one endpoint's detail.
 #[component]

@@ -171,6 +171,26 @@ impl Client {
             .expect("a request");
         Self::body(self.send(request).await).await
     }
+
+    /// A request with the given extra headers; the response status, headers
+    /// and text body are returned.
+    pub async fn call_response(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Body::empty()).expect("a request");
+        let response = self.send(request).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let (_, text) = Self::body(response).await;
+        (status, headers, text)
+    }
 }
 
 /// A loopback server that accepts and immediately closes every connection.

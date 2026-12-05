@@ -1,19 +1,19 @@
 //! Config export and import.
 //!
 //! Export is the full config as TOML with every secret redacted unless the
-//! request explicitly asks for them with `?secrets=true`. Import accepts
-//! endpoints, pools and bindings and merges them by id; a conflicting id is a
-//! 409 and nothing is written. The global `[web]`, `[proxy]` and `[relay]`
-//! sections of an imported body are never applied, so a secret cannot ride
-//! along implicitly.
+//! request explicitly asks for them with both `?secrets=true` and the
+//! `X-Export-Secrets: confirm` header. Import accepts endpoints, pools and
+//! bindings and merges them by id; a conflicting id is a 409 and nothing is
+//! written. The global `[web]`, `[proxy]` and `[relay]` sections of an imported
+//! body are never applied, so a secret cannot ride along implicitly.
 
 use std::collections::HashSet;
 
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Query, State},
-    http::header,
+    extract::State,
+    http::{HeaderMap, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -23,7 +23,7 @@ use proxy_pool_core::{
 };
 use serde::Deserialize;
 
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, api::bindings::accept_client, extract::ApiQuery};
 
 /// The transfer routes, mounted behind the session guard by [`crate::app`].
 pub fn router() -> Router<AppState> {
@@ -37,23 +37,41 @@ struct ExportQuery {
     secrets: Option<String>,
 }
 
-/// `GET /api/export`: the config as TOML, secrets only when confirmed.
+/// `GET /api/export`: the config as TOML, secrets only when both the query and
+/// the confirmation header ask for them.
 async fn export(
     State(state): State<AppState>,
-    Query(query): Query<ExportQuery>,
+    ApiQuery(query): ApiQuery<ExportQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let include_secrets = match query.secrets.as_deref() {
+    let requested = match query.secrets.as_deref() {
         None | Some("false") => false,
         Some("true") => true,
         Some(_) => return Err(ApiError::bad_request("secrets must be true or false")),
     };
+    let confirmed = headers
+        .get("x-export-secrets")
+        .and_then(|value| value.to_str().ok())
+        == Some("confirm");
+    if requested && !confirmed {
+        return Err(ApiError::bad_request(
+            "secrets export requires the X-Export-Secrets: confirm header",
+        ));
+    }
+    let include_secrets = requested && confirmed;
     let mut config = state.store().snapshot();
     if !include_secrets {
         redact(&mut config);
     }
     let body = toml::to_string_pretty(&config)
         .map_err(|_| ApiError::internal("could not serialize the config"))?;
-    Ok(([(header::CONTENT_TYPE, "application/toml")], body))
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/toml"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    ))
 }
 
 /// Clears every secret while keeping the non-secret shape of the config.
@@ -84,6 +102,32 @@ async fn import(
     let text = std::str::from_utf8(&body)
         .map_err(|_| ApiError::bad_request("the import body must be UTF-8 TOML"))?;
     let imported: Config = toml::from_str(text).map_err(|error| toml_error(&error, text))?;
+
+    // The M5 binding policy applies to imports too: a client that cannot be
+    // managed through the bindings API must not enter the config this way.
+    for binding in &imported.bindings {
+        accept_client(&binding.client)?;
+    }
+    // A redacted export has empty credentials, and an endpoint without them
+    // cannot work. Refuse the whole import with a message that says what to
+    // do instead of a bare validation error.
+    let credentialless: Vec<&str> = imported
+        .endpoints
+        .iter()
+        .filter(|endpoint| !has_credentials(&endpoint.auth))
+        .map(|endpoint| endpoint.id.as_str())
+        .collect();
+    if !credentialless.is_empty() {
+        let (noun, pronoun) = if credentialless.len() == 1 {
+            ("endpoint", "its")
+        } else {
+            ("endpoints", "their")
+        };
+        return Err(ApiError::bad_request(format!(
+            "no credentials for {noun} '{}'; re-enter {pronoun} token or user and pass before importing",
+            credentialless.join("', '")
+        )));
+    }
 
     let report = state
         .store()
@@ -154,6 +198,14 @@ async fn import(
         })
         .await?;
     Ok(Json(report))
+}
+
+/// True when the endpoint auth carries a usable credential.
+fn has_credentials(auth: &EndpointAuth) -> bool {
+    match auth {
+        EndpointAuth::Token { token } => !token.is_empty(),
+        EndpointAuth::Basic { user, pass } => !user.is_empty() && !pass.is_empty(),
+    }
 }
 
 /// A TOML parse error with only its position; the source line may hold a

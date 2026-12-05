@@ -41,7 +41,7 @@ async fn list(State(state): State<AppState>) -> Json<Vec<BindingSummary>> {
 }
 
 /// Checks a client key against the accepted set.
-fn accept_client(client: &str) -> Result<(), ApiError> {
+pub(crate) fn accept_client(client: &str) -> Result<(), ApiError> {
     if ACCEPTED_CLIENTS.contains(&client) {
         Ok(())
     } else {

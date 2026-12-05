@@ -3,7 +3,7 @@
 
 mod common;
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use proxy_pool_core::config::{
     BindingConfig, Capability, Config, EndpointAuth, EndpointConfig, PoolConfig, PoolMember,
 };
@@ -83,8 +83,15 @@ async fn export_excludes_secrets_by_default() {
     let (_dir, client) = common::Client::with_login(full_config(), &password).await;
     let expected = client.state.store().snapshot();
 
-    let (status, text) = client.call("GET", "/api/export").await;
+    let (status, headers, text) = client.call_response("GET", "/api/export", &[]).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "a config export is never cached"
+    );
     let exported: Config = toml::from_str(&text).expect("the export is a TOML config");
 
     assert_eq!(exported.endpoints.len(), 2, "the full config is exported");
@@ -120,24 +127,162 @@ async fn export_excludes_secrets_by_default() {
 }
 
 #[tokio::test]
-async fn export_with_secrets_requires_confirmation() {
+async fn export_secrets_require_both_the_query_and_the_header() {
     let password = ["dummy", "export", "password"].join("-");
     let (_dir, client) = common::Client::with_login(full_config(), &password).await;
     let expected = client.state.store().snapshot();
 
-    let (status, text) = client.call("GET", "/api/export?secrets=true").await;
-    assert_eq!(status, StatusCode::OK);
-    let exported: Config = toml::from_str(&text).expect("the export is a TOML config");
-    assert_eq!(
-        exported, expected,
-        "an explicit ?secrets=true exports the config unchanged"
+    // The query alone is not enough.
+    let (status, body) = client
+        .call_json("GET", "/api/export?secrets=true", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "bad_request");
+    assert!(
+        !body.to_string().contains(&dummy_token()),
+        "a refused export carries no secret"
     );
+
+    // The header alone does not turn secrets on either.
+    let (status, headers, text) = client
+        .call_response("GET", "/api/export", &[("x-export-secrets", "confirm")])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(
+        !text.contains(&dummy_token()),
+        "the header alone keeps the default redaction"
+    );
+
+    // Both together export the config unchanged.
+    let (status, headers, text) = client
+        .call_response(
+            "GET",
+            "/api/export?secrets=true",
+            &[("x-export-secrets", "confirm")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let exported: Config = toml::from_str(&text).expect("the export is a TOML config");
+    assert_eq!(exported, expected, "both confirmations export the secrets");
+
+    // A wrong header value is refused.
+    let (status, _, text) = client
+        .call_response(
+            "GET",
+            "/api/export?secrets=true",
+            &[("x-export-secrets", "yes")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_str(&text).expect("the envelope is JSON");
+    assert_eq!(body["error"], "bad_request");
 
     let (status, body) = client
         .call_json("GET", "/api/export?secrets=yes", None)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "bad_request");
+}
+
+#[tokio::test]
+async fn export_query_rejection_keeps_the_envelope() {
+    let (_dir, client) = common::Client::new(common::test_config());
+
+    let (status, text) = client
+        .call("GET", "/api/export?secrets=true&secrets=false")
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_str(&text).expect("the envelope is JSON");
+    assert_eq!(body["error"], "bad_request");
+    assert_eq!(
+        body["message"], "invalid query parameters",
+        "the rejection is generic and never quotes the value"
+    );
+    assert!(
+        !text.contains("duplicate") && !text.contains("secrets"),
+        "the axum rejection text is dropped: {text}"
+    );
+}
+
+#[tokio::test]
+async fn import_applies_the_binding_client_allowlist() {
+    let (_dir, client) = common::Client::new(common::test_config());
+    let imported = Config {
+        endpoints: vec![endpoint("ep_b", "secondary")],
+        pools: vec![pool("pool_b", "imported", "ep_b")],
+        bindings: vec![binding("socks5", "pool_b")],
+        ..Config::default()
+    };
+    let body = toml::to_string_pretty(&imported).expect("the import body serializes");
+    let before = client.state.store().snapshot();
+
+    let (status, text) = client.call_text("POST", "/api/import", &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_str(&text).expect("the envelope is JSON");
+    let message = body["message"].as_str().expect("a message");
+    assert!(
+        message.contains("'*'") && message.contains("'http'"),
+        "the message names the accepted set: {message}"
+    );
+    assert!(
+        !message.contains("socks5"),
+        "the refused client is not echoed: {message}"
+    );
+    assert_eq!(
+        client.state.store().snapshot(),
+        before,
+        "a refused import changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn import_refuses_endpoints_whose_credentials_were_redacted() {
+    let mut config = common::test_config();
+    config.endpoints = vec![
+        endpoint("ep_a", "primary"),
+        basic_endpoint("ep_b", "secondary"),
+    ];
+    let (_export_dir, exporter) = common::Client::new(config);
+    let (status, text) = exporter.call("GET", "/api/export").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_import_dir, importer) = common::Client::new(common::test_config());
+    let before = importer.state.store().snapshot();
+    let (status, text) = importer.call_text("POST", "/api/import", &text).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_str(&text).expect("the envelope is JSON");
+    let message = body["message"].as_str().expect("a message");
+    for id in ["ep_a", "ep_b"] {
+        assert!(
+            message.contains(id),
+            "the message names the affected endpoint {id}: {message}"
+        );
+    }
+    assert!(
+        message.contains("re-enter"),
+        "the message says the credentials must be re-entered: {message}"
+    );
+    assert!(
+        !text.contains(&dummy_token()) && !text.contains(&dummy_pass()),
+        "no credential is echoed: {text}"
+    );
+    assert_eq!(
+        importer.state.store().snapshot(),
+        before,
+        "a refused import writes nothing"
+    );
 }
 
 #[tokio::test]

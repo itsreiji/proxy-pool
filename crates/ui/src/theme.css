@@ -172,6 +172,9 @@ a {
 }
 
 .nav__link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
     padding: 5px 10px;
     border-radius: 999px;
     color: var(--muted-text);
@@ -256,6 +259,7 @@ a {
 
 .input {
     width: 100%;
+    min-height: 44px;
     cursor: text;
     padding: 7px 9px;
     border: 1px solid var(--control-line);
@@ -287,6 +291,10 @@ select.input {
 /* Buttons */
 
 .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
     padding: 6px 12px;
     border: 1px solid var(--control-line);
     border-radius: var(--radius-control);
@@ -724,6 +732,7 @@ select.input {
     display: inline-flex;
     cursor: pointer;
     align-items: center;
+    min-height: 44px;
     gap: 6px;
 }
 
@@ -864,6 +873,9 @@ select.input {
 }
 
 .segment {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
     padding: 3px 10px;
     border: 1px solid transparent;
     border-radius: 999px;
@@ -932,6 +944,9 @@ select.input {
 }
 
 .tab {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
     padding: 3px 12px;
     border: 1px solid transparent;
     border-radius: 999px;
@@ -1007,6 +1022,9 @@ select.input {
 }
 
 a.cell-primary {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
     color: var(--fg);
     text-decoration: none;
 }

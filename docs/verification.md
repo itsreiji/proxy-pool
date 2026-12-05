@@ -188,7 +188,7 @@ coordinator runs it afterwards.
 | Item | Status | Evidence |
 | --- | --- | --- |
 | R-02 em dash | PASS | `grep "—" crates/ui/src` finds none |
-| R-03 mobile and tap targets | FAIL | Source: controls are about 24 to 30px tall (`.button` 6px padding, `.segment` 3px, `.nav__link` 5px) and the CSS has no 44px minimum. A 600px breakpoint and `.table-wrap { overflow-x: auto }` exist, but real overflow and clipping are NOT ASSESSABLE without a browser |
+| R-03 mobile and tap targets | PASS | Recomputed from `theme.css` (border-box): `.button`, `.input`, `.segment`, `.tab`, `.nav__link`, `.check` and `a.cell-primary` all carry `min-height: 44px`, so every button, action link, segmented filter, tab, input, select, textarea and checkbox label is at least 44px tall; `.export-output` keeps its 160px minimum. Rows without controls keep the 36px table density. A 600px breakpoint and `.table-wrap { overflow-x: auto }` exist, but real overflow and clipping are NOT ASSESSABLE without a browser |
 | R-17 statistics | PASS | Every number comes from `/api/overview` or a loaded row; no hard-coded metric |
 | R-18 testimonials | PASS | None rendered |
 | R-23 assets | PASS | No logo, avatar or statistic was invented; identity is the product name as text |
@@ -254,7 +254,7 @@ Recorded because the code is the ground truth:
 - Export and import use a textarea, not a file picker.
 - The Cloudflare deploy dialog is deferred; the Vercel dialog is shipped.
 - The CSS has one 600px breakpoint and horizontally scrollable tables; the
-  sticky name column, the 960/640px layouts and the 44px tap targets from
-  `UI-UX-SPEC.md` are not shipped.
+  sticky name column and the 960/640px layouts from `UI-UX-SPEC.md` are not
+  shipped.
 - `crates/ui/dist` in a working tree can be stale; a release build must run
   `crates/ui/build.sh` before compiling with `--features embedded-ui`.

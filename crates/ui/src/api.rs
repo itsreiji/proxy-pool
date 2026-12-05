@@ -239,20 +239,83 @@ impl ApiClient {
         self.send(HttpMethod::Delete, path, None).await
     }
 
+    /// `GET /api/export`: the config as TOML text.
+    ///
+    /// Secrets are requested only when `include_secrets` is true, and the
+    /// server also requires the `X-Export-Secrets: confirm` header. Both are
+    /// built by [`export_request`] so the query and the header can never
+    /// diverge. Callers warn the operator before asking: see the settings
+    /// page's export flow.
+    pub async fn export(&self, include_secrets: bool) -> Result<String, ApiError> {
+        let (path, headers) = export_request(include_secrets);
+        self.get_text(path, headers).await
+    }
+
+    /// `GET` a path whose response is plain text (the config export is TOML),
+    /// with optional request headers.
+    pub async fn get_text(&self, path: &str, headers: &[(&str, &str)]) -> Result<String, ApiError> {
+        self.send_raw(HttpMethod::Get, path, None, headers)
+            .await
+            .map(|(_, text)| text)
+    }
+
+    /// `POST` a raw text body and parse the JSON response.
+    ///
+    /// Used by the config import, whose body is TOML, not JSON.
+    pub async fn post_text<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &str,
+        content_type: &str,
+    ) -> Result<T, ApiError> {
+        let (status, text) = self
+            .send_raw(HttpMethod::Post, path, Some((content_type, body)), &[])
+            .await?;
+        serde_json::from_str(&text).map_err(|_| {
+            ApiError::invalid_response(RequestContext::api(HttpMethod::Post, path), status)
+        })
+    }
+
     async fn send<T: DeserializeOwned>(
         &self,
         method: HttpMethod,
         path: &str,
         body: Option<&RequestBody>,
     ) -> Result<T, ApiError> {
+        let (status, text) = self
+            .send_raw(
+                method,
+                path,
+                body.map(|body| ("application/json", body.as_str())),
+                &[],
+            )
+            .await?;
+        serde_json::from_str(&text)
+            .map_err(|_| ApiError::invalid_response(RequestContext::api(method, path), status))
+    }
+
+    /// Sends one request and returns the status and body text of a success.
+    ///
+    /// A failure is turned into [`ApiError`] here, so no caller sees a raw
+    /// response body that could carry a credential.
+    async fn send_raw(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<(&str, &str)>,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, String), ApiError> {
         let context = RequestContext::api(method, path);
-        let builder = method
+        let mut builder = method
             .builder(&self.url(path))
             .credentials(RequestCredentials::Include);
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
         let request = match body {
-            Some(body) => builder
-                .header("Content-Type", "application/json")
-                .body(body.as_str())
+            Some((content_type, body)) => builder
+                .header("Content-Type", content_type)
+                .body(body)
                 .map_err(|_| ApiError::invalid_body(context.clone()))?,
             None => builder
                 .build()
@@ -268,7 +331,7 @@ impl ApiClient {
             .await
             .map_err(|error| ApiError::network(context.clone(), &error.to_string()))?;
         if (200..300).contains(&status) {
-            serde_json::from_str(&text).map_err(|_| ApiError::invalid_response(context, status))
+            Ok((status, text))
         } else {
             Err(ApiError::from_response(context, status, &text))
         }
@@ -284,6 +347,20 @@ impl ApiError {
             code: "invalid_request".into(),
             message: "The console could not build the request.".into(),
         }
+    }
+}
+
+/// The path and headers of one export request.
+///
+/// Asking for secrets always carries the confirmation header the server
+/// requires, and a redacted export never carries either.
+fn export_request(
+    include_secrets: bool,
+) -> (&'static str, &'static [(&'static str, &'static str)]) {
+    if include_secrets {
+        ("/export?secrets=true", &[("X-Export-Secrets", "confirm")])
+    } else {
+        ("/export", &[])
     }
 }
 
@@ -348,6 +425,21 @@ mod tests {
         assert!(
             debug.contains("byte body"),
             "only its size is reported: {debug}"
+        );
+    }
+
+    #[test]
+    fn a_secrets_export_carries_both_the_query_and_the_header() {
+        assert_eq!(export_request(false), ("/export", &[][..]));
+        let (path, headers) = export_request(true);
+        assert_eq!(
+            path, "/export?secrets=true",
+            "the query is what asks for secrets"
+        );
+        assert_eq!(
+            headers,
+            &[("X-Export-Secrets", "confirm")],
+            "the server refuses the query without the confirmation header"
         );
     }
 }

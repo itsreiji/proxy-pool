@@ -37,14 +37,27 @@ pub fn Badge(label: String, tone: Tone) -> Element {
     }
 }
 
+/// The text label of a health state.
+///
+/// It is the status: the dot is decorative (`aria-hidden`), so the state is
+/// readable without seeing color, and each state has its own words.
+pub fn health_label(health: &str) -> &'static str {
+    match health {
+        "healthy" => "Healthy",
+        "dead" => "Dead",
+        _ => "Unknown",
+    }
+}
+
 /// A health status: the dot is decorative, the text carries the status.
 #[component]
 pub fn HealthBadge(health: String) -> Element {
-    let (class, label) = match health.as_str() {
-        "healthy" => ("status--healthy", "Healthy"),
-        "dead" => ("status--dead", "Dead"),
-        _ => ("status--unknown", "Unknown"),
+    let class = match health.as_str() {
+        "healthy" => "status--healthy",
+        "dead" => "status--dead",
+        _ => "status--unknown",
     };
+    let label = health_label(&health);
     rsx! {
         span { class: "status {class}",
             span { class: "status__dot", aria_hidden: "true" }
@@ -185,5 +198,36 @@ pub fn RestartBanner() -> Element {
             }
         },
         None => rsx! {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_badge_text_never_depends_on_color_only() {
+        // Every state, including one the server may add later, has words.
+        for health in ["healthy", "dead", "unknown", "something-new"] {
+            assert!(
+                !health_label(health).is_empty(),
+                "every health state has a text label: {health}"
+            );
+        }
+        assert_eq!(health_label("healthy"), "Healthy");
+        assert_eq!(health_label("dead"), "Dead");
+        assert_eq!(health_label("unknown"), "Unknown");
+        assert_eq!(
+            health_label("something-new"),
+            "Unknown",
+            "an unrecognized state is named honestly, not guessed"
+        );
+
+        // The three known states are distinguishable by text alone.
+        let labels: std::collections::HashSet<&str> = ["healthy", "dead", "unknown"]
+            .map(health_label)
+            .into_iter()
+            .collect();
+        assert_eq!(labels.len(), 3, "each state has its own text: {labels:?}");
     }
 }

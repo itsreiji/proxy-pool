@@ -4,6 +4,7 @@
 
 use crate::{
     api::ApiClient,
+    app::Route,
     components::{
         Badge, EmptyState, EnabledBadge, ErrorState, HealthBadge, LoadingState, PageHeader, Tone,
         mark_restart_needed,
@@ -146,7 +147,11 @@ fn EndpointRow(
         tr {
             td {
                 div { class: "cell-stack",
-                    span { class: "cell-primary", "{row.name}" }
+                    Link {
+                        class: "cell-primary",
+                        to: Route::EndpointDetail { id: row.id.clone() },
+                        "{row.name}"
+                    }
                     span { class: "cell-meta mono", "{row.id}" }
                 }
             }

@@ -919,3 +919,99 @@ select.input {
     color: var(--muted-text);
     font-size: 11px;
 }
+
+/* Endpoint detail: the view tabs and the key/value lists. */
+
+.tabs {
+    display: inline-flex;
+    gap: 2px;
+    width: fit-content;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--pill);
+}
+
+.tab {
+    padding: 3px 12px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted-text);
+    font: inherit;
+    cursor: pointer;
+}
+
+.tab:hover {
+    color: var(--fg);
+}
+
+.tab--active {
+    border-color: var(--line);
+    background: var(--card);
+    color: var(--fg);
+    font-weight: 600;
+}
+
+.tab-panel {
+    display: grid;
+    gap: 12px;
+    padding: 14px;
+}
+
+.kv-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin: 0;
+    padding: 14px;
+}
+
+.kv {
+    display: grid;
+    gap: 2px;
+}
+
+.kv__label {
+    color: var(--muted-text);
+    font-size: 11px;
+}
+
+.kv__value {
+    margin: 0;
+}
+
+.mono-wrap {
+    overflow-wrap: anywhere;
+}
+
+/* A persistent statement that a saved change is not live yet. */
+
+.note {
+    padding: 10px 14px;
+    border: 1px solid var(--amber);
+    border-radius: var(--radius-card);
+    background: var(--card);
+}
+
+/* Settings: export and import blocks. */
+
+.settings-section {
+    display: grid;
+    gap: 10px;
+    padding: 14px;
+}
+
+.export-output {
+    min-height: 160px;
+    resize: vertical;
+}
+
+a.cell-primary {
+    color: var(--fg);
+    text-decoration: none;
+}
+
+a.cell-primary:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}

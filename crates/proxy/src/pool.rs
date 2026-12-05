@@ -98,6 +98,9 @@ impl PoolRuntime {
     /// Builds the runtime, or `None` when no pools are configured so routing
     /// stays on the legacy `[relay]` path.
     pub fn from_config(cfg: &Config) -> Option<Arc<Self>> {
+        if cfg.pools.is_empty() {
+            return None;
+        }
         Self::from_config_with_runtime(cfg, &SharedRuntime::from_config(cfg))
     }
 

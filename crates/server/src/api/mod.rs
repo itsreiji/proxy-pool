@@ -4,6 +4,7 @@
 //! guard.
 
 pub mod bindings;
+pub mod deploy;
 pub mod endpoints;
 pub mod overview;
 pub mod pools;

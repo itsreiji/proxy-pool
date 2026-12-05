@@ -36,6 +36,11 @@ pub fn app(state: AppState) -> Router {
     let protected: Router<AppState> = Router::new()
         .route("/api/session", get(auth::session))
         .merge(api::endpoints::router())
+        .merge(api::pools::router())
+        .merge(api::bindings::router())
+        .merge(api::overview::router())
+        .merge(api::settings::router())
+        .merge(api::transfer::router())
         // The bare prefix, a trailing slash and any deeper path are all
         // unknown API routes; mounting each form keeps them behind the guard
         // (`/api/{*rest}` does not match an empty rest).

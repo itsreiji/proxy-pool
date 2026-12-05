@@ -1,7 +1,10 @@
 use std::{io::ErrorKind, net::SocketAddr, path::PathBuf};
 
 use proxy_pool_core::config::Config;
-use proxy_pool_proxy::{pool::PoolRuntime, server::ProxyServer};
+use proxy_pool_proxy::{
+    pool::{PoolRuntime, SharedRuntime},
+    server::ProxyServer,
+};
 
 use crate::Error;
 
@@ -32,7 +35,8 @@ pub async fn run(args: Args) -> Result<(), Error> {
     }
     config.validate()?;
 
-    let pools = PoolRuntime::from_config(&config);
+    let shared = SharedRuntime::from_config(&config);
+    let pools = PoolRuntime::from_config_with_runtime(&config, &shared);
     let server = ProxyServer::bind_with_options(config.proxy.clone(), config.relay.clone(), pools)?;
     tracing::info!("proxy listening on {} (http)", server.local_addr());
     server

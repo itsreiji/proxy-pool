@@ -43,25 +43,74 @@ pub struct PoolRuntime {
     pub registry: Arc<Registry>,
     pub health: Arc<HealthState>,
     pub selection: SelectionState,
-    stats: HashMap<String, Arc<EndpointStats>>,
+    stats: Arc<StatsMap>,
     permits: HashMap<String, Arc<Semaphore>>,
     fetch_client: Option<Arc<FetchClientFactory>>,
+}
+
+/// The live per-endpoint counters, indexed by endpoint id.
+///
+/// Built from the configured endpoints alone, so the web console can read
+/// traffic even when no pool is configured.
+pub struct StatsMap {
+    stats: HashMap<String, Arc<EndpointStats>>,
+}
+
+impl StatsMap {
+    /// The counters for `endpoint_id`, if it is configured.
+    pub fn get(&self, endpoint_id: &str) -> Option<Arc<EndpointStats>> {
+        self.stats.get(endpoint_id).cloned()
+    }
+
+    /// Every configured endpoint's counters, in unspecified order.
+    pub fn iter(&self) -> Vec<(String, Arc<EndpointStats>)> {
+        self.stats
+            .iter()
+            .map(|(id, stats)| (id.clone(), Arc::clone(stats)))
+            .collect()
+    }
+}
+
+/// Health and statistics for every configured endpoint, independent of pools.
+///
+/// Built once and shared by the pool runtime, the health monitor and the web
+/// console, so all of them observe the same state even with zero pools.
+pub struct SharedRuntime {
+    pub health: Arc<HealthState>,
+    pub stats: Arc<StatsMap>,
+}
+
+impl SharedRuntime {
+    pub fn from_config(cfg: &Config) -> Self {
+        let stats = cfg
+            .endpoints
+            .iter()
+            .map(|endpoint| (endpoint.id.clone(), Arc::new(EndpointStats::new())))
+            .collect();
+        Self {
+            health: Arc::new(HealthState::new(&cfg.endpoints)),
+            stats: Arc::new(StatsMap { stats }),
+        }
+    }
 }
 
 impl PoolRuntime {
     /// Builds the runtime, or `None` when no pools are configured so routing
     /// stays on the legacy `[relay]` path.
     pub fn from_config(cfg: &Config) -> Option<Arc<Self>> {
+        Self::from_config_with_runtime(cfg, &SharedRuntime::from_config(cfg))
+    }
+
+    /// Builds the runtime over an existing [`SharedRuntime`], or `None` when no
+    /// pools are configured.
+    ///
+    /// The health and statistics handles are shared with every other consumer
+    /// (the health monitor, the web console), so they all see one state.
+    pub fn from_config_with_runtime(cfg: &Config, shared: &SharedRuntime) -> Option<Arc<Self>> {
         if cfg.pools.is_empty() {
             return None;
         }
         let registry = Arc::new(Registry::from_config(cfg));
-        let health = Arc::new(HealthState::new(registry.endpoints()));
-        let stats = registry
-            .endpoints()
-            .iter()
-            .map(|endpoint| (endpoint.id.clone(), Arc::new(EndpointStats::new())))
-            .collect();
         let permits = registry
             .endpoints()
             .iter()
@@ -74,9 +123,9 @@ impl PoolRuntime {
             .collect();
         Some(Arc::new(Self {
             registry,
-            health,
+            health: Arc::clone(&shared.health),
             selection: SelectionState::new(),
-            stats,
+            stats: Arc::clone(&shared.stats),
             permits,
             fetch_client: None,
         }))
@@ -105,7 +154,7 @@ impl PoolRuntime {
 
     /// The live counters for `endpoint_id`, if it is configured.
     pub fn stats(&self, endpoint_id: &str) -> Option<Arc<EndpointStats>> {
-        self.stats.get(endpoint_id).cloned()
+        self.stats.get(endpoint_id)
     }
 
     /// The concurrency semaphore for `endpoint_id`, if it is configured.
@@ -179,5 +228,74 @@ fn endpoint_capable(endpoint: &EndpointConfig, capability: PoolCapability<'_>) -
                 && OriginPolicy::new(&endpoint.allowed_origins)
                     .is_ok_and(|policy| policy.allows(target))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proxy_pool_core::{
+        config::{PoolConfig, PoolMember},
+        health::HealthStatus,
+    };
+
+    fn endpoint(id: &str) -> EndpointConfig {
+        EndpointConfig {
+            id: id.into(),
+            name: id.into(),
+            ..EndpointConfig::default()
+        }
+    }
+
+    #[test]
+    fn shared_runtime_covers_endpoints_without_pools() {
+        let cfg = Config {
+            endpoints: vec![endpoint("ep_a"), endpoint("ep_b")],
+            ..Config::default()
+        };
+
+        let shared = SharedRuntime::from_config(&cfg);
+
+        for id in ["ep_a", "ep_b"] {
+            assert!(shared.stats.get(id).is_some(), "stats exist for {id}");
+            assert_eq!(shared.health.status(id), HealthStatus::Unknown);
+            assert!(shared.health.is_usable(id), "health is usable for {id}");
+        }
+        assert!(shared.stats.get("ep_missing").is_none());
+
+        let mut ids: Vec<String> = shared.stats.iter().into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        assert_eq!(ids, ["ep_a", "ep_b"]);
+
+        assert!(
+            PoolRuntime::from_config(&cfg).is_none(),
+            "no pools keeps the legacy path"
+        );
+    }
+
+    #[test]
+    fn shared_runtime_hands_the_same_stats_and_health_to_the_pool_runtime() {
+        let cfg = Config {
+            endpoints: vec![endpoint("ep_a")],
+            pools: vec![PoolConfig {
+                id: "pool_a".into(),
+                name: "pool_a".into(),
+                members: vec![PoolMember {
+                    endpoint: "ep_a".into(),
+                    ..PoolMember::default()
+                }],
+                ..PoolConfig::default()
+            }],
+            ..Config::default()
+        };
+
+        let shared = SharedRuntime::from_config(&cfg);
+        let runtime =
+            PoolRuntime::from_config_with_runtime(&cfg, &shared).expect("pools are configured");
+
+        assert!(Arc::ptr_eq(&runtime.health, &shared.health));
+        let from_pool = runtime.stats("ep_a").expect("endpoint stats");
+        let from_shared = shared.stats.get("ep_a").expect("endpoint stats");
+        assert!(Arc::ptr_eq(&from_pool, &from_shared));
     }
 }

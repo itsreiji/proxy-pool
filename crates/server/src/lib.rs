@@ -32,16 +32,32 @@ pub use state::{AppState, ConfigStore};
 /// other `/api` path goes through the session guard (and every state-changing
 /// request through the same-origin check) when a web password is configured.
 pub fn app(state: AppState) -> Router {
-    build_app(state, api::deploy::router())
+    build_app(state, api::deploy::router(), api::route_test::router())
 }
 
 /// [`app`] with an injected Vercel deploy backend, so tests exercise the deploy
 /// route end to end without a provider.
 pub fn app_with_deploy<V: api::deploy::VercelDeployer>(state: AppState, deploy: V) -> Router {
-    build_app(state, api::deploy::router_with(deploy))
+    build_app(
+        state,
+        api::deploy::router_with(deploy),
+        api::route_test::router(),
+    )
 }
 
-fn build_app(state: AppState, deploy: Router<AppState>) -> Router {
+/// [`app`] with a diagnostic tunnel backend that does not need a provider.
+pub fn app_with_route_tester<T: api::route_test::RouteTester>(
+    state: AppState,
+    tester: T,
+) -> Router {
+    build_app(
+        state,
+        api::deploy::router(),
+        api::route_test::router_with(tester),
+    )
+}
+
+fn build_app(state: AppState, deploy: Router<AppState>, route_test: Router<AppState>) -> Router {
     let guard_state = state.clone();
     let protected: Router<AppState> = Router::new()
         .route("/api/session", get(auth::session))
@@ -49,9 +65,11 @@ fn build_app(state: AppState, deploy: Router<AppState>) -> Router {
         .merge(api::pools::router())
         .merge(api::bindings::router())
         .merge(api::overview::router())
+        .merge(api::observability::router())
         .merge(api::settings::router())
         .merge(api::transfer::router())
         .merge(deploy)
+        .merge(route_test)
         // The bare prefix, a trailing slash and any deeper path are all
         // unknown API routes; mounting each form keeps them behind the guard
         // (`/api/{*rest}` does not match an empty rest).

@@ -3,7 +3,11 @@ mod common;
 use std::{net::SocketAddr, time::Duration};
 
 use common::{start_proxy, start_proxy_with_shutdown};
-use proxy_pool_core::config::ProxyConfig;
+use proxy_pool_core::{
+    config::{Config, ProxyConfig},
+    stats::TrafficSnapshot,
+};
+use proxy_pool_proxy::{pool::SharedRuntime, server::ProxyServer};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -111,6 +115,72 @@ async fn tunnels_bytes_both_ways() {
 }
 
 #[tokio::test]
+async fn direct_connect_counts_the_supplied_runtime_without_pools() {
+    let (upstream, upstream_task) = start_echo("127.0.0.1:0").await.expect("echo binds");
+    let cfg = Config {
+        proxy: ProxyConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ProxyConfig::default()
+        },
+        ..Config::default()
+    };
+    let shared = SharedRuntime::from_config(&cfg);
+    let server = ProxyServer::bind_with_shared(cfg.proxy, cfg.relay, None, shared.clone())
+        .expect("proxy binds");
+    let proxy = server.local_addr();
+    let (shutdown, stop) = oneshot::channel();
+    let serve = tokio::spawn(async move {
+        server
+            .serve(async {
+                let _ = stop.await;
+            })
+            .await
+    });
+    let mut tunnel = connect_tunnel(proxy, &upstream.to_string()).await;
+    tunnel.write_all(b"ping").await.unwrap();
+    let mut reply = [0; 4];
+    tunnel.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+    let expected = TrafficSnapshot {
+        attempts: 1,
+        successes: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(shared.overall.snapshot(), expected);
+    assert_eq!(shared.direct.snapshot(), expected);
+    assert!(shared.pool_snapshots().is_empty());
+    assert!(shared.stats.iter().is_empty());
+    shutdown.send(()).unwrap();
+    let mut buf = [0; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    serve.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !shared.connections.snapshot().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        shared.overall.snapshot(),
+        TrafficSnapshot {
+            upload_bytes: 4,
+            download_bytes: 4,
+            ..expected
+        },
+        "close finalizes payload exactly once"
+    );
+    upstream_task.abort();
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
 async fn refused_upstream_is_502() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a throwaway port");
     let closed = listener.local_addr().expect("throwaway address");
@@ -129,13 +199,23 @@ async fn refused_upstream_is_502() {
 #[tokio::test]
 async fn malformed_authority_is_400() {
     let (proxy, _proxy_task) = start_proxy(ProxyConfig::default()).await;
-    let mut client = TcpStream::connect(proxy).await.expect("connect to proxy");
-    client
-        .write_all(b"CONNECT noport HTTP/1.1\r\nHost: noport\r\n\r\n")
-        .await
-        .expect("send CONNECT");
+    for authority in [
+        "noport",
+        "credential@relay.example:443",
+        "relay.example%2e:443",
+        "relay.example#frag:443",
+        "[relay.example]:443",
+    ] {
+        let mut client = TcpStream::connect(proxy).await.expect("connect to proxy");
+        client
+            .write_all(
+                format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .expect("send CONNECT");
 
-    assert_eq!(read_status(&mut client).await, 400);
+        assert_eq!(read_status(&mut client).await, 400, "{authority}");
+    }
 }
 
 #[tokio::test]

@@ -136,8 +136,34 @@ impl From<&BindingConfig> for BindingSummary {
 pub struct Overview {
     pub totals: TrafficTotals,
     pub endpoints: Vec<EndpointSummary>,
+    pub routes: Vec<TrafficRow>,
     /// RFC 3339 timestamp of when the snapshot was taken.
     pub generated_at: String,
+}
+
+/// One since-start traffic cut; endpoints may belong to more than one pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrafficRow {
+    pub route: String,
+    pub kind: String,
+    pub id: Option<String>,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub attempts: u64,
+    pub known_upload_attempts: u64,
+    pub complete_download_attempts: u64,
+    pub send_failures: u64,
+    pub cancelled_downloads: u64,
+    pub download_errors: u64,
+}
+
+/// A redacted entry from the shared in-memory log buffer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogEntrySummary {
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub target: String,
+    pub message: String,
 }
 
 /// Aggregate counters across every endpoint.
@@ -148,6 +174,21 @@ pub struct TrafficTotals {
     pub failures: u64,
     pub in_flight: u64,
     pub latency_ms: Option<u64>,
+}
+
+/// One live dispatch; route ids are absent until an upstream is selected.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionSummary {
+    pub id: u64,
+    pub client: String,
+    pub listener: String,
+    pub target: String,
+    pub pool: Option<String>,
+    pub endpoint: Option<String>,
+    pub state: String,
+    pub duration_ms: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
 }
 
 /// A login request.
@@ -294,6 +335,22 @@ pub struct DeployVercelResponse {
     pub updated: bool,
 }
 
+/// A host-only target; omitted fields use `example.com:443`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteTestRequest {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// One tunnel opening, without updating routing health or traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteTestReport {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
 /// One endpoint's manual test outcome.
 ///
 /// A manual test reports only: it never writes routing health.
@@ -347,6 +404,76 @@ pub struct ImportReport {
     pub imported_bindings: usize,
 }
 
+/// A restart-only proxy edit. Omitted fields keep their stored values;
+/// empty credentials keep the hash, while empty TLS paths clear the path.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxySettingsUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub https: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socks5: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+}
+
+impl fmt::Debug for ProxySettingsUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxySettingsUpdate")
+            .field("bind", &self.bind)
+            .field("http", &self.http)
+            .field("https", &self.https)
+            .field("socks5", &self.socks5)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("max_connections", &self.max_connections)
+            .finish()
+    }
+}
+
+/// A restart-only web edit. Empty credentials keep the stored hash;
+/// the JWT secret is not editable.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSettingsUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_ttl_minutes: Option<u64>,
+}
+
+impl fmt::Debug for WebSettingsUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSettingsUpdate")
+            .field("bind", &self.bind)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("jwt_ttl_minutes", &self.jwt_ttl_minutes)
+            .finish()
+    }
+}
+
 /// The read-only settings summary served to the console.
 ///
 /// It carries display values and presence flags only: a password hash, a JWT
@@ -368,6 +495,7 @@ pub struct WebListenerSummary {
     pub username: String,
     /// A login is configured; the hash is never exposed.
     pub has_password: bool,
+    pub jwt_ttl_minutes: u64,
 }
 
 /// The proxy listener.
@@ -382,6 +510,7 @@ pub struct ProxyListenerSummary {
     pub has_password: bool,
     pub has_tls_cert: bool,
     pub has_tls_key: bool,
+    pub connect_timeout_ms: u64,
     pub max_connections: usize,
 }
 
@@ -416,6 +545,61 @@ mod tests {
         let json = serde_json::to_string(value).expect("a DTO serializes to JSON");
         let back: T = serde_json::from_str(&json).expect("a DTO deserializes from JSON");
         assert_eq!(&back, value, "a DTO survives a JSON roundtrip");
+    }
+
+    #[test]
+    fn connection_summary_roundtrips_with_stable_wire_fields() {
+        let mut summary = ConnectionSummary {
+            id: 42,
+            client: "127.0.0.1:5555".into(),
+            listener: "http".into(),
+            target: "example.com:443".into(),
+            pool: None,
+            endpoint: None,
+            state: "connecting".into(),
+            duration_ms: 123,
+            up_bytes: 0,
+            down_bytes: 0,
+        };
+        roundtrip(&summary);
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            serde_json::json!({
+                "id": 42,
+                "client": "127.0.0.1:5555",
+                "listener": "http",
+                "target": "example.com:443",
+                "pool": null,
+                "endpoint": null,
+                "state": "connecting",
+                "duration_ms": 123,
+                "up_bytes": 0,
+                "down_bytes": 0
+            })
+        );
+        summary.pool = Some("pool_a".into());
+        summary.endpoint = Some("ep_a".into());
+        summary.state = "active".into();
+        summary.up_bytes = 10;
+        summary.down_bytes = 20;
+        let cloned = summary.clone();
+        assert_eq!(cloned, summary);
+        roundtrip(&summary);
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            serde_json::json!({
+                "id": 42,
+                "client": "127.0.0.1:5555",
+                "listener": "http",
+                "target": "example.com:443",
+                "pool": "pool_a",
+                "endpoint": "ep_a",
+                "state": "active",
+                "duration_ms": 123,
+                "up_bytes": 10,
+                "down_bytes": 20
+            })
+        );
     }
 
     fn test_endpoint() -> EndpointConfig {
@@ -461,6 +645,7 @@ mod tests {
                 bind: "127.0.0.1:8787".into(),
                 username: "operator".into(),
                 has_password: true,
+                jwt_ttl_minutes: 720,
             },
             proxy: ProxyListenerSummary {
                 bind: "127.0.0.1:8080".into(),
@@ -471,6 +656,7 @@ mod tests {
                 has_password: true,
                 has_tls_cert: true,
                 has_tls_key: false,
+                connect_timeout_ms: 10_000,
                 max_connections: 512,
             },
             relay: RelaySummary {
@@ -578,6 +764,7 @@ mod tests {
                 latency_ms: Some(42),
             },
             endpoints: vec![summary],
+            routes: Vec::new(),
             generated_at: "2026-12-05T00:00:00Z".into(),
         });
         roundtrip(&TrafficTotals {
@@ -817,6 +1004,88 @@ mod tests {
         );
         assert!(debug.contains("<redacted>"), "the token is marked redacted");
         assert!(debug.contains("demo"), "the project stays visible");
+    }
+
+    #[test]
+    fn listener_patch_serialization_omits_kept_fields() {
+        let proxy = ProxySettingsUpdate {
+            tls_cert: Some(String::new()),
+            max_connections: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(proxy).unwrap(),
+            serde_json::json!({"tls_cert":"", "max_connections":7})
+        );
+        let web = WebSettingsUpdate {
+            jwt_ttl_minutes: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&web).unwrap(),
+            "{\"jwt_ttl_minutes\":18446744073709551615}"
+        );
+    }
+
+    #[test]
+    fn listener_edits_deserialize_optional_fields_and_redact_credentials() {
+        let credential = "dummy-settings-input-credential";
+        let proxy: ProxySettingsUpdate = serde_json::from_value(serde_json::json!({
+            "bind": "[::1]:0", "http": false, "https": true, "socks5": true,
+            "username": "proxy-next", "password": credential,
+            "tls_cert": "/dummy/cert.pem", "tls_key": "",
+            "connect_timeout_ms": 1000, "max_connections": 1
+        }))
+        .unwrap();
+        assert_eq!(proxy.bind.as_deref(), Some("[::1]:0"));
+        assert_eq!(proxy.http, Some(false));
+        assert_eq!(proxy.https, Some(true));
+        assert_eq!(proxy.socks5, Some(true));
+        assert_eq!(proxy.username.as_deref(), Some("proxy-next"));
+        assert!(proxy.password.as_deref() == Some(credential));
+        assert_eq!(proxy.tls_cert.as_deref(), Some("/dummy/cert.pem"));
+        assert_eq!(proxy.tls_key.as_deref(), Some(""));
+        assert_eq!(proxy.connect_timeout_ms, Some(1000));
+        assert_eq!(proxy.max_connections, Some(1));
+        let web: WebSettingsUpdate = serde_json::from_value(serde_json::json!({
+            "bind": "127.0.0.1:0", "username": "web-next",
+            "password": credential, "jwt_ttl_minutes": 17
+        }))
+        .unwrap();
+        assert_eq!(web.bind.as_deref(), Some("127.0.0.1:0"));
+        assert_eq!(web.username.as_deref(), Some("web-next"));
+        assert!(web.password.as_deref() == Some(credential));
+        assert_eq!(web.jwt_ttl_minutes, Some(17));
+        for debug in [
+            format!("{proxy:?}"),
+            format!("{proxy:#?}"),
+            format!("{web:?}"),
+            format!("{web:#?}"),
+        ] {
+            assert!(
+                !debug.contains(credential),
+                "Debug must not expose a credential"
+            );
+            assert!(debug.contains("<redacted>"));
+            assert!(debug.contains("next"), "non-secret fields stay visible");
+        }
+        assert_eq!(
+            serde_json::from_str::<ProxySettingsUpdate>("{}").unwrap(),
+            ProxySettingsUpdate::default()
+        );
+        assert_eq!(
+            serde_json::from_str::<WebSettingsUpdate>("{}").unwrap(),
+            WebSettingsUpdate::default()
+        );
+    }
+
+    #[test]
+    fn listener_edits_reject_unknown_fields_including_stored_secrets() {
+        for field in ["jwt_secret", "password_hash", "unknown_setting"] {
+            let input = serde_json::json!({ field: "dummy-rejected-input", "username": "next" });
+            assert!(serde_json::from_value::<ProxySettingsUpdate>(input.clone()).is_err());
+            assert!(serde_json::from_value::<WebSettingsUpdate>(input).is_err());
+        }
     }
 
     #[test]

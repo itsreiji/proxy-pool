@@ -1,7 +1,8 @@
 # Low-Level Design
 
-Status: code-level design of M1-M4 as implemented; provider fetch egress is
-disabled. Planned items are M5-M7. Paths are relative to the repository root.
+Status: code-level design through M6 as locally implemented; provider fetch
+egress is disabled. Explicit deferrals and M7 remain open. Paths are relative
+to the repository root.
 
 ## 1. proxy-pool-core
 
@@ -10,7 +11,7 @@ disabled. Planned items are M5-M7. Paths are relative to the repository root.
 `pub const SCHEMA_VERSION: u32 = 1;` All structs derive serde traits with
 `#[serde(default, deny_unknown_fields)]`.
 ```rust
-Config { schema, web, proxy, relay }         WebConfig { bind, username, password_hash, jwt_secret, jwt_ttl_minutes }
+Config { schema, web, proxy, relay, endpoints, pools, bindings }         WebConfig { bind, username, password_hash, jwt_secret, jwt_ttl_minutes }
 ProxyConfig { bind, http, https, socks5, username, password_hash, tls_cert, tls_key, connect_timeout_ms, max_connections }
 RelayConfig { enabled, url, token, username, password, timeout_ms }
 ```
@@ -27,7 +28,8 @@ URL with a host, no userinfo, query or fragment; errors never echo it.
 `UnsupportedSchema { found, expected }`), at least one listener, non-empty
 proxy and web usernames, a password hash for any non-loopback bind (proxy and
 web separately), cert plus key for HTTPS, `connect_timeout_ms >= 1000`,
-`max_connections > 0`, then `RelayConfig::validate`.
+`1 <= max_connections <= 1_000_000`, `1 <= jwt_ttl_minutes <= 10_080`, then
+`RelayConfig::validate`.
 
 `Config::load` reads the file, warns on Unix when group or other permission
 bits are set (`mode & 0o077 != 0`), parses TOML and validates. `Config::save` creates the parent as 0700, writes
@@ -63,7 +65,7 @@ userinfo.
 ### 2.1 Server lifecycle (`crates/proxy/src/server.rs`)
 
 ```rust
-pub struct ProxyServer { listener: TcpListener, cfg: ProxyConfig, relay: RelayConfig, addr: SocketAddr }
+pub struct ProxyServer { listener: TcpListener, cfg: ProxyConfig, relay: RelayConfig, pools: Option<Arc<PoolRuntime>>, shared: SharedRuntime, addr: SocketAddr }
 impl ProxyServer {
     pub fn bind_with_relay(cfg: ProxyConfig, relay: RelayConfig) -> std::io::Result<Self>;
     pub async fn serve(self, shutdown: impl Future<Output = ()> + Send) -> std::io::Result<()>;
@@ -76,13 +78,31 @@ and the pinned shutdown future.
 
 ### 2.2 Concurrency model
 
-`ProxyState { cfg, relay, client: Client<HttpConnector, Incoming>, semaphore: Arc<Semaphore>, shutdown: watch::Sender<bool> }` is cloned per socket. Each connection is a `tokio::JoinSet` task that acquires an owned permit (`max_connections`) and serves `http1::Builder::new().keep_alive(true).serve_connection(...).with_upgrades()`. On shutdown the loop breaks, `shutdown.send(true)` fires, the JoinSet drains for `DRAIN_TIMEOUT` (5 s), then `abort_all()` and a final join. CONNECT tunnels are detached `tokio::spawn` tasks that observe the same watch; the drain covers connection tasks, not those tunnels. Accepted sockets get TCP_NODELAY.
+`ProxyState { cfg, relay, client: Client<HttpConnector, CountingBody<Incoming>>, semaphore: Arc<Semaphore>, shutdown: watch::Sender<bool>, pools, peer, listener: Listener, shared: SharedRuntime, negotiation_deadline: Option<tokio::time::Instant> }` is cloned per socket. The accept loop reserves an owned permit (`max_connections`) before accepting, then spawns a `tokio::JoinSet` client task. That task peeks without consuming the first byte: 0x16 selects HTTPS only when enabled, 0x05 selects SOCKS5 only when enabled, and all other bytes require HTTP enabled. Disabled protocols close without falling through. Detection and TLS or SOCKS5 negotiation share one `connect_timeout_ms` deadline and are cancelled by shutdown; they never run inline in the accept loop. HTTP and HTTPS use the same generic `http1::Builder::new().keep_alive(true).serve_connection(...).with_upgrades()` service with the selected listener id. SOCKS5 delegates to `socks5::serve`. The loop reaps completed tasks. On shutdown, `shutdown.send_replace(true)` retains the signal even for client tasks not yet subscribed; the JoinSet drains for `DRAIN_TIMEOUT` (5 s), then `abort_all()` and a final join. CONNECT tunnels remain detached `tokio::spawn` tasks observing the same watch; after HTTP upgrade or the SOCKS5 success reply and handoff they no longer hold a listener permit. Accepted sockets get TCP_NODELAY.
+
+The private `tls::acceptor(cert, key)` loads the PEM chain and private key once
+in `serve`, before accepting or starting health monitoring. It uses explicit
+rustls ring and no ALPN. Read errors retain their I/O kind, parse/invalid-pair
+errors use `InvalidData`, and diagnostics include only static text and file
+paths, never the underlying parser error or file contents. Missing path options
+return `InvalidInput` even for callers bypassing config validation. TLS-disabled
+listeners do not read TLS files.
+
+`ProxyServer::bind_with_shared(cfg, relay, pools, shared)` retains the supplied
+runtime, including with no pools. `bind_with_options` reuses `PoolRuntime.shared`
+when supplied, otherwise constructs a runtime from its proxy/relay inputs.
+`bind` and `bind_with_relay` delegate to it; CLI passes its existing shared
+runtime through `bind_with_shared` so the console observes the same counters.
+With pools supplied, `bind_with_shared` checks identity of every SharedRuntime
+Arc handle, including the private pool-counter map. Matching clones are allowed;
+independent or partially mixed runtimes return `InvalidInput` before binding.
+Neither supplied runtime is silently replaced.
 
 ### 2.3 Dispatch and authorization
 
 `handle`: `authorize` first (407 on failure), then CONNECT to
 `connect::handle_connect`, then a request URI with a scheme to
-`http_forward::handle`, else 400 `absolute-form request required`.
+`fetch::handle`, else 400 `absolute-form request required`.
 
 ```rust
 fn authorize(cfg: &ProxyConfig, req: &Request<Incoming>) -> Result<(), Response<ProxyBody>>
@@ -94,11 +114,40 @@ fn authorize(cfg: &ProxyConfig, req: &Request<Incoming>) -> Result<(), Response<
 Basic realm="proxy-pool"`. `text_response`, `full_body` and `infallible` build
 `ProxyBody = BoxBody<Bytes, hyper::Error>`.
 
-### 2.4 Absolute-form forwarding (`crates/proxy/src/http_forward.rs`)
+### 2.4 Absolute-form fetch and forwarding
 
-`handle` rejects schemes other than `http`/`https` (400), strips hop-by-hop
+`fetch::handle` resolves the selected listener's binding. A bound pool accepts
+validated, explicitly approved HTTPS targets only, with no direct fallback;
+the production provider egress safety gate remains unchanged. Requests retain
+the nonreplayable-body guard, pre-dispatch-only retries, endpoint/global attempt
+caps, shared setup budget and admission-anchored response-body deadline.
+
+One connection row is registered after target/method validation, before permit
+waiting. It starts `connecting` without route metadata; the selected pool and
+endpoint are filled at attempt start, and headers make it `active`. The same
+row survives failover and response streaming. Registry overflow suppresses only
+the row, not traffic accounting.
+
+`CountingBody<B>` counts submitted request data frames and read response data
+frames, including unknown-length bodies, never headers or trailers. It forwards
+body hints without treating a zero size hint as completion. EOF, an authoritative
+`is_end_stream`, or trailers finalize a complete download; a body error records
+one download error, and early drop records one cancellation. Empty end-stream
+bodies finish without a poll. `DeadlineBody` remains inside the response wrapper.
+Request/response wrappers share a fetch-only `FetchAttempt` owner: it finalizes
+per-attempt bytes to endpoint, pool/direct and overall, ends in-flight once and
+releases the endpoint permit after both sides finish or drop, even when headers
+arrive before upload completion. Send errors and cancelled setup retain submitted
+bytes; pre-egress retries have none. Known request length is flagged per attempt.
+Health probes do not enter this accounting path.
+
+Legacy resolution delegates to `http_forward::handle`, which rejects schemes
+other than `http`/`https` (400), strips hop-by-hop
 headers, and awaits `state.client.request(req)` under `connect_timeout_ms`.
 Responses stream back; an upstream error is 502, a timeout 504.
+The same body wrappers and dispatch-row lifetime count legacy absolute-form
+payload in direct/overall with no endpoint or pool. Its existing unbounded
+response-body deadline and HTTP connector behavior are unchanged.
 `strip_hop_by_hop` removes headers named by `Connection` plus
 `Proxy-Authorization`, `Connection`, `TE`, `Trailer`, `Transfer-Encoding`,
 `Upgrade`, `Proxy-Connection` and `Keep-Alive`.
@@ -108,16 +157,35 @@ Responses stream back; an upstream error is 502, a timeout 504.
 ```rust
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 pub fn parse_authority(authority: &str) -> Option<(String, u16)>
+pub(crate) async fn open_upstream(state: &ProxyState, host: &str, port: u16) -> Result<OpenedUpstream, UpstreamFailure>
 pub(crate) async fn handle_connect(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody>
 ```
 `handle_connect` takes the authority from `uri().authority()` or the path and
-parses it. Setup uses `connect_timeout_ms`, or the smaller of it and
+parses it, then delegates routing and opening to `open_upstream`. Binding
+resolution uses `state.listener.id()` for CONNECT and absolute-form fetch.
+Setup uses `connect_timeout_ms`, or the smaller of it and
 `relay.timeout_ms` when relaying. Relay: `WsTunnel::open` inside the timeout,
 `TunnelError::Timeout` to 504, anything else to 502. Direct:
-`TcpStream::connect`, error 502, timeout 504. It spawns a task that awaits
-`hyper::upgrade::on(req)`, wraps the stream in `TokioIo`, and selects between
+`TcpStream::connect`, error 502, timeout 504. One optional connection row is
+registered before opening and retained across failover, upgrade and copying.
+Its route is set after opening; it becomes active after upgrade. The detached
+task awaits `hyper::upgrade::on(req)` with shutdown cancellation, wraps the
+client stream in `TokioIo`, and selects between
 `copy_bidirectional(&mut upstream, &mut client)` and `shutdown.changed()`,
 logging byte counts on close. The HTTP side returns 200 immediately.
+`OpenedUpstream` owns the boxed stream, optional endpoint permit and optional
+`AttemptCounters`, and carries the selected pool/endpoint ids (none for legacy).
+Its drop ends in-flight and releases the permit, including
+on upgrade failure, disconnect or shutdown. A separate opening guard balances
+begin/end on setup failure or cancellation. Each opened attempt updates endpoint,
+pool/direct and overall counters once. `CountingIo` wraps only the opened
+upstream during copying, counting reads as download and writes as upload,
+without HTTP, SOCKS5, listener TLS or Worker handshake bytes. `TunnelAccounting` owns
+the whole upstream and optional row; its drop adds the live payload totals
+once before the upstream ends the attempt and the row is removed. It finalizes
+on EOF, copy error, shutdown or task drop, using independent counters if the
+registry is full. The typed route failures are `NoPool`, `NoTunnelEndpoint`, `Timeout`
+and `Error`, mapped to the existing HTTP responses in API-SPEC section 1.3.
 `parse_authority` accepts `host:port` and `[v6]:port`, rejecting unbracketed
 colons, an empty host, whitespace or `/` in the host, and port 0 or non-numeric.
 
@@ -135,6 +203,56 @@ colons, an empty host, whitespace or `/` in the host, and port 0 or non-numeric.
 | CONNECT setup timeout, relay timeout, forward timeout | 504 |
 | Successful CONNECT | 200 |
 | Forwarded HTTP | Upstream status, streamed body |
+
+### 2.7 SOCKS5 (`crates/proxy/src/socks5.rs`)
+
+`pub(crate) async fn serve(stream: TcpStream, state: ProxyState) -> io::Result<()>`
+uses the detector's negotiation deadline for greeting, RFC 1929 auth and request
+parsing. It requires offered method 2 when a password hash exists, otherwise
+offered method 0; no compatible method receives [5,255] and close. Auth compares
+username bytes in constant time and always runs Argon2id password verification,
+off the async executor so negotiation timeout and shutdown stay responsive.
+Invalid UTF-8 passwords fail even if verification of the substitute empty input
+matches. Malformed/zero-length auth fields receive [1,1] and close.
+
+Only CONNECT is accepted: command errors reply 7, unsupported ATYP replies 8,
+and malformed/truncated requests reply 1 when writable. IPv4 and IPv6 use fixed
+octet arrays; nonempty domain bytes must be ASCII alphanumeric, dot, hyphen or
+underscore. Accepted domains retain case and trailing dots without local DNS
+resolution on the Worker path. Port zero is rejected. No credentials or raw
+frames enter diagnostics or registry targets.
+
+After target validation, one optional registry guard starts in `connecting`.
+`open_upstream` owns routing, retries and its separate setup budget, keyed by
+`socks5`; cancellation drops its opening guard. The selected route is attached
+when opened. Failure replies use zero bound IPv4 address/port with status 6 for
+timeout and 1 for all other route failures. Reply writes have a bounded
+`connect_timeout_ms` budget and observe shutdown. The listener permit remains
+held through setup and reply. Only a successfully written reply hands the
+entire `OpenedUpstream` and registry guard to `TunnelAccounting` in a detached,
+shutdown-aware `copy_bidirectional` with an upstream `CountingIo`, preserving
+half-close. The row becomes `active` and is
+removed on task end. Registry capacity exhaustion never blocks the tunnel.
+Live payload bytes and final traffic totals follow the same accounting and
+drop ordering as HTTP/HTTPS CONNECT.
+
+### 2.8 Shared observability
+
+`SharedRuntime` shares health, endpoint stats, overall/direct/pool counters,
+`ConnectionRegistry` and `LogBuffer` between proxy and `AppState`. Counter maps
+retain used ids after removal and allocate dynamic ids on first use. Overview
+reads synthesize zeros for configured idle ids without inserting runtime rows.
+After writers quiesce, overall = direct + all pool subtotals. Endpoint rows
+are an independent cut because an endpoint may belong to several pools;
+snapshots are not atomic across rows or columns. Totals reset on restart.
+
+`ConnectionRegistry` defaults to 4096 entries. Its unique RAII handle holds a
+weak registry reference and shared directional counters. Registration overflow
+returns no handle, increments a saturating dropped counter and logs once per
+full episode; the dispatch and payload accounting still run. Snapshots list
+connecting/active rows in id order; handle drop removes the row. `CountingIo`
+adds successful upstream read growth to down and accepted writes to up, never
+Pending, errors, protocol framing or bytes not accepted by that IO boundary.
 
 ## 3. proxy-pool-transport (`crates/transport/src/tunnel.rs`)
 
@@ -182,16 +300,49 @@ AsyncWrite + Unpin`, so tests use a plain stream.
 ### 3.4 Error surface (`crates/transport/src/error.rs`)
 
 `Error::{InvalidUrl, WebSocket, Handshake(String), VersionMismatch{client,
-worker}, TargetRejected(String), Timeout, Json, Io}`. Messages name hosts,
-versions and worker codes only, never credentials.
+worker}, TargetRejected(String), Timeout, Json, Io}`. Messages name the client
+protocol version and fixed categories only: Worker-supplied detail and serde
+parse text are never formatted, so no credential can reach stderr. Unknown
+Worker codes are replaced by a fixed message, never echoed.
 
 ## 4. proxy-pool-cli
 
-`main.rs` defines clap `Cli { command }` with `Command::{Init, Run, Check}`, a
-tracing subscriber with `EnvFilter` from `RUST_LOG` (default `info`), and
+`main.rs` defines clap `Cli { command }` with `Command::{Init, Run, Check, Deploy}`, a
+tracing subscriber with an independently filtered stderr layer (`RUST_LOG`,
+default `info`) and a `DEBUG`-filtered `logging::BufferLayer`, and
 `Error::{Message(String), Core(core::Error), Io(std::io::Error)}`, printed as
 `proxy-pool: {error}` with exit code 1. `resolve_config_path` returns
 `--config` or `Config::default_path()`.
+
+`main` creates one `Arc<LogBuffer>` and passes it to `run::run(args, logs)`.
+`serve_with_path(config, path, no_web, logs, shutdown)` constructs
+`SharedRuntime::with_logs`, so CLI tracing, proxy routing and `AppState` share
+the same buffer. Public `serve(config, no_web, shutdown)` retains its signature
+and supplies a fresh buffer. Startup config secrets are registered before
+operational events; `AppState` also registers supplied configs and the generated,
+persisted JWT secret. `ConfigStore` optionally shares the buffer and registers
+candidate secrets before validation/save diagnostics and before publishing the
+persisted candidate under the config write lock. Failed candidates can leave
+extra redaction values, but disk and memory still change only after a successful
+atomic save; running listener/auth state still changes only on restart.
+
+`FieldVisitor` collects event fields as `name=value`. Names containing `token`,
+`password`, `pass`, `secret`, `authorization`, `cookie` or `jwt`, ignoring
+ASCII case, are masked before invoking `Debug`/`Display`; this conservatively
+covers conventional compound field names too. Level and target accompany the
+message in `LogBuffer::push`, which masks exact registered values in both target
+and message using original-input overlap unions before truncating/storing.
+Registration also re-masks entries already retained. The set is bounded to 512
+values / 256 KiB in least-recently-registered order; the current config's
+values are pinned against eviction, and a value evicted at a cap is re-redacted
+out of the ring before it is retired. The caps win if the active set alone
+exceeds them, and a single value larger than the byte budget is not registered. The buffer filter is independent of stderr even at `RUST_LOG=off`
+or `RUST_LOG=trace`. The buffer holds 1000 entries and caps each message at
+4096 bytes on a UTF-8 boundary after masking. Log targets have no absolute byte
+cap; the registered-secret set is bounded as above. Registration masks exact
+values of at least eight bytes, not arbitrary future values. The standard stderr
+formatter is not this redaction layer; dependency TRACE output is not promised
+safe. JSON logging remains planned; the M6 API/UI below read this buffer.
 
 - `init` (`--config`, `--force`): refuses an existing file without `--force`;
   generates 16-character alphanumeric proxy and web passwords and a 32-byte hex
@@ -248,3 +399,32 @@ are ignored after the handshake.
 - Handshake frames are at most 4096 bytes and time-bounded; writes are at most 64 KiB per frame.
 - No whole body or tunnel is buffered: hyper streams bodies, the tunnel returns frame remainders, and `copy_bidirectional` streams both ways.
 - The Worker requires a configured credential and checks the target before connecting.
+
+## 7. M6 control plane and console
+
+- `crates/server/src/api/observability.rs` mounts protected connections, logs
+  and text-download routes. JSON logs are newest-first (default 200, limit
+  clamped 1..=1000); download is oldest-first for all retained matching entries,
+  escaping CR/LF. Level is a minimum severity. Production tracing captures
+  DEBUG and above; a Trace query cannot recover uncaptured events.
+- `api/settings.rs` applies optional proxy/web PATCH DTOs through the config
+  store, validates and atomically saves before publishing. Blank passwords
+  keep hashes; TLS paths support keep/clear/set. Responses contain safe saved
+  timeout/TTL and presence flags, never passwords, hashes, JWT secret or TLS
+  paths. Running auth/binds/TTL stay fixed until restart.
+- `api/route_test.rs` uses an injected `RouteTester`; the real tester opens
+  one endpoint tunnel with its whole setup timeout, sends no application
+  payload and drops it. Disabled/dead tunnel endpoints are allowed manually.
+  Strict target syntax and literal/local-name guards precede dialing; DNS is
+  not resolved here and the Worker's rebinding limitation is unchanged. No
+  routing health, traffic, latency, in-flight or registry state is mutated.
+- All management routes reuse cookie-session and same-origin checks; bearer
+  headers alone do not authenticate. Loopback-only open mode is unchanged.
+- `crates/ui` uses independent manual traffic/connections refresh resources,
+  endpoint diagnostic tabs and independent settings forms. Process-wide logs
+  have a minimum-level select and same-origin cookie-authenticated download.
+  Task 16 FIX1 puts secret-free save completion/restart notification at app
+  root while original form updates remain scoped, so navigation cannot lose
+  a confirmed save's restart notice or let an old result overwrite a remount.
+  Browser/tab termination and ambiguous network commit are not covered by
+  this in-memory notice. No hot auth, auto restart or refresh timer is added.

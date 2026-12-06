@@ -4,6 +4,8 @@ pub mod config;
 pub mod error;
 pub mod fetch;
 pub mod health;
+pub mod net;
+pub mod observability;
 pub mod pool;
 pub mod stats;
 pub mod strategy;

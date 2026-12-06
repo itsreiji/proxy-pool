@@ -191,7 +191,8 @@ async fn handshake(
 }
 
 fn parse_reply(text: &str, pending: VecDeque<Bytes>) -> Result<VecDeque<Bytes>, Error> {
-    let reply: HandshakeReply = serde_json::from_str(text)?;
+    let reply: HandshakeReply = serde_json::from_str(text)
+        .map_err(|_| Error::Handshake("invalid handshake reply".into()))?;
     if reply.ok {
         return Ok(pending);
     }
@@ -204,9 +205,9 @@ fn parse_reply(text: &str, pending: VecDeque<Bytes>) -> Result<VecDeque<Bytes>, 
         "target" => Err(Error::TargetRejected(
             reply.detail.unwrap_or_else(|| code.clone()),
         )),
-        _ => Err(Error::Handshake(format!(
-            "worker refused the tunnel: {code}"
-        ))),
+        // An unknown code is Worker-supplied text: never echo it. It can be a
+        // credential-shaped token (hex, base64url) and this message is logged.
+        _ => Err(Error::Handshake("worker refused the tunnel".into())),
     }
 }
 

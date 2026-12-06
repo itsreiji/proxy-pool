@@ -1,9 +1,12 @@
 mod check;
 mod init;
 
+use std::sync::Arc;
+
 use clap::{Parser, Subcommand};
-use proxy_pool_cli::{deploy, run};
-use tracing_subscriber::EnvFilter;
+use proxy_pool_cli::{deploy, logging, run};
+use proxy_pool_core::observability::LogBuffer;
+use tracing_subscriber::{EnvFilter, filter::LevelFilter, prelude::*};
 
 #[derive(Parser)]
 #[command(
@@ -26,14 +29,19 @@ enum Command {
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    let logs = Arc::new(LogBuffer::new());
+    let env = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(env),
         )
+        .with(logging::BufferLayer::new(Arc::clone(&logs)).with_filter(LevelFilter::DEBUG))
         .init();
     let result = match cli.command {
         Command::Init(args) => init::run(args),
-        Command::Run(args) => run::run(args),
+        Command::Run(args) => run::run(args, logs),
         Command::Check(args) => check::run(args),
         Command::Deploy(args) => {
             deploy::run(args).map_err(|error| proxy_pool_cli::Error::Message(error.to_string()))

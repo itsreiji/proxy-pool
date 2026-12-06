@@ -53,6 +53,22 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn with_route_tester<T: proxy_pool_server::api::route_test::RouteTester>(
+        config: Config,
+        tester: T,
+    ) -> (TempDir, Self) {
+        let (dir, state) = test_state(config);
+        let router = proxy_pool_server::app_with_route_tester(state.clone(), tester);
+        (
+            dir,
+            Self {
+                router,
+                state,
+                cookie: None,
+            },
+        )
+    }
+
     pub fn new(config: Config) -> (TempDir, Self) {
         let (dir, state) = test_state(config);
         let router = proxy_pool_server::app(state.clone());

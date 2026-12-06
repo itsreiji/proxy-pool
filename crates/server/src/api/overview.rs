@@ -1,16 +1,19 @@
 //! The traffic overview API.
 //!
-//! Totals are summed from the shared per-endpoint counters; the latency total
-//! is the mean of the endpoints that have a sample, so it never invents a
-//! number for an endpoint that has not answered yet.
+//! Legacy totals retain their endpoint-only semantics. Route rows use the
+//! independent overall, pool, direct and endpoint cuts from the shared runtime.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use axum::{Json, Router, extract::State, routing::get};
 use proxy_pool_core::{
-    api::{EndpointSummary, Overview, TrafficTotals},
-    config::EndpointConfig,
+    api::{EndpointSummary, Overview, TrafficRow, TrafficTotals},
+    config::{Config, EndpointConfig},
     health::HealthStatus,
+    stats::TrafficSnapshot,
 };
 use proxy_pool_proxy::pool::SharedRuntime;
 
@@ -21,7 +24,7 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/api/overview", get(overview))
 }
 
-/// `GET /api/overview`: traffic totals plus one row per endpoint.
+/// `GET /api/overview`: legacy endpoint totals plus full since-start route rows.
 async fn overview(State(state): State<AppState>) -> Json<Overview> {
     let config = state.store().snapshot();
     let endpoints: Vec<EndpointSummary> = config
@@ -56,6 +59,7 @@ async fn overview(State(state): State<AppState>) -> Json<Overview> {
     Json(Overview {
         totals,
         endpoints,
+        routes: traffic_rows(&config, &state.shared),
         generated_at: rfc3339(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -63,6 +67,92 @@ async fn overview(State(state): State<AppState>) -> Json<Overview> {
                 .as_secs(),
         ),
     })
+}
+
+fn traffic_rows(config: &Config, shared: &SharedRuntime) -> Vec<TrafficRow> {
+    let mut rows = vec![traffic_row(
+        "Overall".into(),
+        "overall",
+        None,
+        shared.overall.snapshot(),
+    )];
+    let mut pools: BTreeMap<_, _> = shared
+        .pool_snapshots()
+        .into_iter()
+        .map(|(id, counters)| (id, counters.snapshot()))
+        .collect();
+    for pool in &config.pools {
+        pools.entry(pool.id.clone()).or_default();
+    }
+    for (id, snapshot) in pools {
+        let name = config
+            .pools
+            .iter()
+            .find(|pool| pool.id == id)
+            .map_or(id.as_str(), |pool| pool.name.as_str());
+        rows.push(traffic_row(
+            format!("Pool {name}"),
+            "pool",
+            Some(id),
+            snapshot,
+        ));
+    }
+    rows.push(traffic_row(
+        "Direct".into(),
+        "direct",
+        None,
+        shared.direct.snapshot(),
+    ));
+    let mut configured = HashSet::new();
+    for endpoint in &config.endpoints {
+        configured.insert(endpoint.id.as_str());
+        rows.push(traffic_row(
+            endpoint.name.clone(),
+            "endpoint",
+            Some(endpoint.id.clone()),
+            shared
+                .stats
+                .get(&endpoint.id)
+                .map_or_else(TrafficSnapshot::default, |stats| stats.traffic().snapshot()),
+        ));
+    }
+    let mut removed: Vec<_> = shared
+        .stats
+        .iter()
+        .into_iter()
+        .filter(|(id, _)| !configured.contains(id.as_str()))
+        .collect();
+    removed.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (id, stats) in removed {
+        rows.push(traffic_row(
+            format!("Removed {id}"),
+            "removed",
+            Some(id),
+            stats.traffic().snapshot(),
+        ));
+    }
+    rows
+}
+
+fn traffic_row(
+    route: String,
+    kind: &str,
+    id: Option<String>,
+    snapshot: TrafficSnapshot,
+) -> TrafficRow {
+    TrafficRow {
+        route,
+        kind: kind.into(),
+        id,
+        upload_bytes: snapshot.upload_bytes,
+        download_bytes: snapshot.download_bytes,
+        attempts: snapshot.attempts,
+        known_upload_attempts: snapshot.known_upload_attempts,
+        complete_download_attempts: snapshot.complete_download_attempts,
+        send_failures: snapshot.send_failures,
+        cancelled_downloads: snapshot.cancelled_downloads,
+        download_errors: snapshot.download_errors,
+    }
 }
 
 /// One endpoint row with live health and traffic merged in.

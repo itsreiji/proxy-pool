@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use proxy_pool_core::config::Config;
 
 pub mod deploy;
+pub mod logging;
 pub mod run;
 
 /// A CLI failure, printed by the binary as `proxy-pool: <error>`.

@@ -1,7 +1,8 @@
 # Verification
 
-Manual checks that need a real client or a real provider. Each run gets a row;
-the tables stay empty until a check is actually run.
+Local automated results and checks that need a real client, provider or human
+operator. Retained automated Chromium fixtures are labelled separately from
+manual checks. A result is recorded only for a run that actually occurred.
 
 ## Automated local results (M4)
 
@@ -240,9 +241,11 @@ coordinator runs it afterwards.
 | R-30 no clone | PASS | magpie is the user's explicit reference, not a popular-product clone |
 | R-31 reasons | PASS | Every major choice has a one-line reason in `DESIGN.md` |
 
-### M5 deviations and open findings
+### Historical M5 deviations and open findings
 
-Recorded because the code is the ground truth:
+These describe M5 at that checkpoint, not current M6 deferrals. The M6 section
+below supersedes traffic, connections, logs, listeners and route-test deferrals;
+bulk/sort, file picker, Cloudflare deployment and exact layouts remain open.
 
 - The traffic card is reduced: overall totals and per-endpoint attempts,
   successes, failures, in-flight and latency. There are no per-route rows,
@@ -258,3 +261,225 @@ Recorded because the code is the ground truth:
   shipped.
 - `crates/ui/dist` in a working tree can be stale; a release build must run
   `crates/ui/build.sh` before compiling with `--features embedded-ui`.
+
+## Listeners and observability (M6)
+
+Implemented locally on `feat/m6-listeners-observability`, HEAD
+`8ade52a0352f7a564818cc08fb10694be43565b0` plus the existing uncommitted
+Tasks 1-16/FIX1 and Task 17 docs. The approved authority is
+`docs/superpowers/specs/2026-12-05-m6-listeners-observability-design.md` (draft
+header stale, approved per plan/ledger). This section does not approve live
+provider egress, deployment or an official magpie client. Prior M4/M5 results
+above are historical runs, not reruns or additional current coverage.
+
+### Fresh automated gate (Task 17, 2026-12-06)
+
+Evidence directory `E` below means
+`.superpowers/sdd/2026-12-05-m6-listeners-observability/` in this checkout.
+It is intentionally retained as ignored local evidence while work is
+uncommitted, not a promise these artifacts are tracked or published remotely.
+
+Every command used `PATH=/root/.cargo/bin:$PATH`. Cargo ran from the repository
+root; `dx build --release` ran with working directory `crates/ui` (not a shell
+`cd` chain). `E/task-17-tools.cjs` retained each exact argv/cwd, numeric exit,
+start/end and separate complete stdout/stderr files. A `.log` concatenates
+stdout then stderr; it is not an interleaved temporal transcript. Paired JSON
+is the exit record even when output is empty. Fresh test failures/flakes: none
+observed in this one run; no rerun, filter or concurrency suppression was used.
+
+| Gate | Numeric exit | Actual result | Evidence relative to E |
+| --- | ---: | --- | --- |
+| `cargo fmt --check` | 0 | clean, no stdout/stderr | `task-17-fmt.json`, `task-17-fmt.log` |
+| `cargo clippy --all-targets -- -D warnings` | 0 | completed, no warnings | `task-17-clippy.json`, `task-17-clippy.log` |
+| `cargo test` | 0 | 604 passed, 0 failed, 0 ignored, 0 filtered; 44 result groups including seven zero-test doc-test groups (superseded by the fix-wave gate below) | `task-17-cargo-test.json`, `task-17-cargo-test.log`, `task-17-test-summary.json` |
+| `dx build --release` | 0 | client build completed, wasm-bindgen and three assets copied to `target/dx/proxy-pool-ui/release/web/public` | `task-17-dx-build.json`, `task-17-dx-build.log` |
+| `git diff --check` | 0 | no whitespace errors | `task-17-diff-check.json`, `task-17-diff-check.log` |
+
+The fresh gate supersedes earlier run gates as final M6 evidence; counts are
+not summed across tasks/reruns. It runs default workspace features, not a new
+embedded-ui/browser acceptance run. UI source was unchanged by Task 17, so
+`build.sh` was not rerun: active `crates/ui/dist` remains the Task 16 FIX1
+package, not replaced by `dx`'s target-directory output. The exact BEFORE and
+final preservation checks include ignored dist, manifests, prior dirty files
+outside `.kilo`, and the unchanged index. No Worker files changed, so no Node
+Worker suites were rerun. The Node evidence helper is not a Worker suite.
+Final whitespace and baseline-relative diff checks are retained with the
+Task 17 report/package; the review patch is not the cumulative diff from HEAD.
+
+### Whole-change review fix wave (2026-12-06)
+
+The M6 whole-change review (`final-review-report.md`) found four Important
+issues. All four are fixed in the working tree: Worker-supplied error detail is
+kept out of `Display` (so stderr and the log buffer/download cannot carry it);
+CONNECT authorities must be a reg-name, IPv4 literal or bracketed IPv6 literal;
+`max_connections` is bounded to 1..=1,000,000; and `jwt_ttl_minutes` to
+1..=10,080 in `Config::validate` (API edits and config loads) and the UI forms.
+Regression tests were written first (RED) and now pass: the transport error
+test, `rejects_userinfo_uri_delimiters_and_non_ip_brackets` plus the extended
+`malformed_authority_is_400`, `worker_target_detail_is_absent_from_connect_buffer_and_formatted_events`,
+`fake_worker_fetch_detail_is_absent_from_buffer_and_formatted_events`,
+`runtime_limits_accept_boundaries_and_reject_values_outside_them`,
+`runtime_limits_are_enforced_when_loading_toml`,
+`listener_numbers_are_checked_without_overflow` and
+`startup_login_issues_positive_cookie_lifetimes_at_both_ttl_boundaries`.
+
+A fresh re-review of the fix wave found one residual Important issue
+(serde parse errors could still echo Worker text through `Error::Json`) and two
+end-to-end detail-absence tests that could not fail (no buffer layer, INFO
+default, spawned tasks outside the dispatcher). Both are fixed: malformed
+handshake replies map to a fixed error and `Json` no longer formats its payload,
+and the two tests now attach a DEBUG buffer layer to the proxy's own
+`LogBuffer`, run on a current-thread runtime under a thread-wide dispatcher,
+and assert a positive control event alongside marker absence. A direct
+`ProxyServer::bind_with_options` caller above `Semaphore::MAX_PERMITS` is now
+rejected instead of panicking.
+
+A third review pass then found that an unknown Worker error code could still
+reach `Display` through a 32-character alphanumeric filter (a token shape), that
+endpoint `max_concurrent` was unbounded and could panic `Semaphore::new` on
+restart, and that LRU eviction could retire a still-active config secret at the
+cap. All three are fixed: unknown codes yield a fixed message, `max_concurrent`
+is validated to 1..=65,535 at the config boundary (API and UI included) and
+refused before `Semaphore::new`, and active config secrets are pinned against
+eviction while a rejected mutation re-pins the running config. The version
+mismatch test now asserts against the supplied detail value.
+
+Final locally rerun gate after all fixes: `cargo fmt --check` exit 0, `cargo
+clippy --all-targets -- -D warnings` exit 0, `cargo test` exit 0 with 634 passed,
+0 failed across 44 result groups, `git diff --check` exit 0, and `sh build.sh`
+(dx bundle --release) exit 0. Logs are `final-gate3-fmt.log`,
+`final-gate3-clippy.log`, `final-gate3-cargo-test.log` and
+`final-gate3-dx-build.log` under the evidence directory; earlier fix-wave logs
+are superseded. The four Minor findings are also fixed: the secret registry is
+bounded (512 values / 256 KiB) with LRU retirement that re-redacts the ring
+first and registration that reaches retained entries; the listener admission
+test orders a close-vs-served race through FIFO accept and the held permit
+instead of sleeps; deterministic pool CONNECT tests cover the upgrade-failure
+and already-latched-shutdown handoffs (attempt, permit and row cleanup); and
+barrier-controlled tests observe the redaction publication window plus
+nonsensitive Debug reentry. Log targets still have no absolute byte cap, and no
+new browser run was performed for these Rust-only changes.
+
+### Named test evidence
+
+These tests actually appeared as `ok` in the Task 17 604-test run, rather than
+being inferred from the test source or earlier milestone counts. The per-suite
+counts below are historical; the fix-wave gate section supersedes the total.
+
+| Concern | Suite and count in fresh run | Representative test names |
+| --- | --- | --- |
+| Shared bind, protocol flags, TLS startup/upgrade/shutdown | `proxy/tests/listeners.rs`, 12 passed | `http_and_tls_share_one_bind_without_consuming_the_first_byte_or_offering_alpn`, `disabled_tls_and_socks_never_fall_through_to_enabled_http`, `https_binding_is_used_for_the_tls_proxy_instead_of_the_http_binding`, `tls_setup_errors_name_paths_without_file_contents` |
+| SOCKS5 auth/CONNECT, shared opener and payload lifecycle | `proxy/tests/socks5.rs`, 21 passed | `method_selection_never_downgrades_configured_auth`, `rfc1929_checks_both_credentials_and_accepts_only_the_matching_pair`, `bind_and_udp_and_unknown_commands_are_refused`, `shared_opener_retries_without_replacing_the_dispatch_row`, `copy_errors_finalize_partial_payload_for_http_and_socks5` |
+| Live rows, exact tunnel bytes and cap | `proxy/tests/observe.rs`, 16 passed | `an_active_http_row_has_live_payload_bytes_and_survives_upgrade`, `a_closed_tunnel_reports_exact_payload_bytes`, `a_full_http_registry_still_counts_payload_at_close`, `default_capacity_retains_exactly_the_advertised_number_of_rows` |
+| Actual known/unknown body frames, direct accounting and failure/cancel | `proxy/tests/pool_fetch.rs`, 46 passed | `known_and_unknown_fetch_bodies_count_payload_and_keep_one_live_row`, `a_partial_upload_send_error_counts_only_submitted_body_frames`, `direct_forwarding_counts_body_frames_in_direct_and_overall`, `registry_overflow_does_not_lose_fetch_totals` |
+| API snapshots, aggregate cuts, redacted log list/download and session guard | `server/tests/observability.rs`, 12 passed | `overview_routes_add_up`, `shared_endpoints_and_direct_traffic_are_distinct_cuts`, `removed_endpoints_and_pools_keep_their_traffic_rows`, `repeated_overview_reads_preserve_counter_membership_identity_and_values`, `log_download_is_a_chronological_escaped_redacted_attachment`, `observability_routes_use_the_existing_session_guard` |
+| Strict diagnostic tunnel, no state mutation or new DNS guarantee | `server/tests/route_test.rs`, 13 passed | `a_private_target_is_refused_before_dialing`, `disabled_and_dead_endpoints_remain_manually_testable`, `defaults_and_explicit_targets_use_one_exact_endpoint_without_mutation`, `real_tester_opens_one_tunnel_sends_only_metadata_and_drops_it` |
+| Restart-only edits, keep/clear/set, atomic failure and cookie/origin auth | `server/tests/settings.rs`, 12 passed | `tls_paths_support_keep_clear_set_and_atomic_https_validation`, `absent_and_empty_credentials_keep_hashes_and_nonempty_rotates_them`, `failed_atomic_saves_leave_disk_memory_and_running_auth_unchanged`, `web_edits_persist_but_login_session_bind_and_ttl_wait_for_restart`, `settings_edits_require_the_session_cookie_and_same_origin` |
+| UI formatting, strict route parsing, filters, safe settings and form models | UI unit suite, 44 passed | `bytes_and_durations_format_honestly`, `the_level_filter_is_a_floor`, `log_times_are_exact_unix_seconds_for_every_u64`, `route_targets_require_a_host_and_nonzero_port`, `https_requires_both_tls_paths_before_submit`, `settings_errors_discard_reflected_credentials_and_codes` |
+| Buffer masking/filtering and bounded entries/messages | core/CLI/proxy unit suites (included in the Task 17 run, not extra suites) | `log_buffer_registered_secrets_are_redacted_everywhere`, `log_buffer_long_messages_are_truncated_to_the_limit`, `buffer_debug_filter_is_independent_of_the_stderr_env_filter`, `overflow_capture_survives_first_callsite_use_on_an_unsubscribed_thread` |
+
+Task 14's report line 43 overcounts its focused helper run. The actual
+`task-14-helpers-green.log` records **six** tests (five new and one existing
+filter), not seven/two existing. Its separate 33-UI/592-workspace counts remain
+historical, not added to the Task 17 604. Tasks 15 and 16 had intermediate
+failures; their reports retain those RED/intermediate logs rather than hiding
+them behind final success filenames. The final Task 16 FIX1 gates record
+numeric exits; initial Task 16 output-only gates did not all retain exits.
+
+### Retained automated Chromium fixtures
+
+No new browser run was performed in Task 17. The following were actual prior
+automated headless Chromium 156.0.8078.4 runs against release WASM and local
+loopback Axum fixtures. They are not human manual checks. Read each report's
+control/state checklist for its exact scope; these are not a global M5/M6
+regression audit. Local injection/interception does not establish provider
+egress, real deployment or live-client success.
+
+| Retained scope | Recorded checks, not rerun here | Report and primary evidence relative to E |
+| --- | --- | --- |
+| Task 14 traffic and connections | 57 main + 8 additional checks, 65 for that scope only. Independent Refresh/Retry, busy/empty/error/zero, row identity, real local auth and action invalidation; light/dark 1440/390px plus 320/768/960px geometry and CSS 200% zoom | `task-14-report.md` Recorded Clicks And States; `task-14-browser-evidence.json`, `task-14-browser-extra-evidence.json`, `task-14-browser-run.log`, `task-14-browser-extra.log`; screenshots `task-14-populated-390-dark.png`, `task-14-zoom-200.png` |
+| Task 15 process-wide logs and tunnel route form | 107 main + 19 additional checks, 126 for that scope only. Three tabs and keyboard pattern, all level floors, authenticated attachment, delayed/error/Retry/stale-resource states, strict targets, disabled/dead manual route tests and unchanged real local traffic/health | `task-15-report.md` Browser evidence checklist; `task-15-browser-evidence.json`, `task-15-browser-extra-evidence.json`, `task-15-browser-run3.log`, `task-15-browser-extra-final.log`; screenshot groups `task-15-logs-*`, `task-15-route-*`, `task-15-zoom-*` |
+| Task 16 original listener/credential forms | One final 125-check run, not all earlier attempts combined. Real local settings PATCH/persistence, separate forms/drafts, TLS keep/clear/set, write-only passwords, validation, atomic failure/Retry, focus and restart-only auth/bind/TTL; 1440/390 themes plus width/CSS-zoom probes | `task-16-report.md` Browser Evidence checklist; `task-16-browser-evidence.json`, `task-16-browser-delivery.log`; `task-16-saved-390-dark.png`, `task-16-invalid-390-light.png` |
+| Task 16 FIX1 navigation regression | 16 focused checks (eight cases for each form), counted once despite repeated GREEN runs. Held real committed responses survive navigation with restart notice; remount reads saved state with blank secret inputs; old success/failure cannot overwrite new drafts/focus; actual failed save and Retry | `task-16-report.md` FIX1 Focused Browser Regressions; `task-16-fix1-navigation-red.log`, `task-16-fix1-navigation-green-final.log`, `task-16-fix1-navigation-green-evidence.json`; `task-16-fix1-proxy-banner-after-navigation.png`, `task-16-fix1-web-banner-after-navigation.png` |
+
+Do not add these counts into a product-wide or unique-regression total. FIX1
+supersedes the original form-scoped completion behavior, not a rerun of all
+125 original checks. Prior gates are replaced by Task 17's fresh gate above.
+Fixture sources/archives remain `task-14-browser-fixtures.tar.gz`,
+`task-15-browser-harness.tar.gz`, `task-16-browser-tools.tar.gz`
+and `task-16-fix1-navigation.cjs`. No secret fixture
+values are reproduced in this document or API/download URLs.
+
+All these final browser records report zero page exceptions, not zero console
+errors: expected session-discovery 401 and injected/real 400/500/503 diagnostics
+are disclosed in each report (Task 16 original 17 console entries; FIX1 six
+expected network errors). They measured sampled contrast, key/ARIA/focus and
+geometry on changed surfaces in Chromium only. They do **not** cover Firefox,
+WebKit, physical phones/devices, screen readers, native browser zoom, OS
+keyboards, full accessibility conformance, every M5 route/control, or provider
+acceptance. Zoom used CSS 200%, not browser chrome zoom. Task 16 fixtures did
+not start proxy listeners, read real TLS files or perform daemon restarts;
+Rust listener/settings tests provide separate local coverage. FIX1 covers
+in-app navigation, not browser termination or ambiguous network commits.
+
+### Manual browser checklist (M6, unrun)
+
+These are human/operator checks, separate from the automated fixtures above.
+No result cells are filled because no such run was performed in Task 17.
+
+| Check | Date | Browser/device | Result | Notes |
+| --- | --- | --- | --- | --- |
+| Traffic rows/precision/removed rows and independent Refresh/Retry during real local traffic | | | | |
+| Active connection state, live bytes, close/removal and manual snapshot freshness | | | | |
+| Process-wide Logs floor, Refresh/Retry, authenticated download and secret-safe sharing | | | | |
+| Manual tunnel route test on enabled/disabled/dead endpoints, safe failure, no health/traffic mutation | | | | |
+| Proxy/web form save/failure/Retry, TLS keep/clear/set, blank passwords and restart notice after navigation | | | | |
+| Controlled daemon restart: saved bind/protocol/auth/TTL and TLS files actually take effect | | | | |
+| Both themes, full keyboard traversal and screen-reader announcements across changed and existing routes | | | | |
+| Physical mobile keyboard, native browser zoom and Firefox/WebKit behavior | | | | |
+
+### Real-client listener checklist (M6, unrun)
+
+Use a client-trusted proxy certificate and separate proxy credentials over a
+protected connection. Configure the official magpie client for each enabled
+scheme (`http`, `https`, `socks5`) without putting secret values in a URL or
+report. Confirm one provider request, matching listener binding, fail-closed
+routing and payload/connection lifecycle. No real provider/client was used here.
+
+| Date | Client/version | Listener scheme | Result | Notes |
+| --- | --- | --- | --- | --- |
+| | | | | |
+
+### Conservative scope and remaining work
+
+- FR-047 remains partial/planned: fetch deadlines are implemented, legacy
+  direct-forwarder response-body reads remain unbounded.
+- FR-086 remains partial: web-login failures are limited, proxy-auth failures
+  are not. FR-095 optional JSON logging remains planned.
+- Daily traffic persistence is open, not implemented. Actual known/unknown
+  payload frames supersede PLAN's older omission (now reconciled in 6.1.3).
+  Overall/direct/pool equality holds only after writers quiesce; endpoints
+  shared across pools are an independent cut, not pool-summable rows.
+- Registry capacity is 4096 rows; overflow still counts traffic. Logs retain
+  1000 entries with 4096-byte messages and an independent DEBUG buffer filter.
+  Standard stderr formatting is not this mask; arbitrary dependency TRACE is
+  not promised safe. Log targets have no absolute byte cap; the secret registry
+  is bounded to 512 values / 256 KiB with LRU retirement, and registration
+  re-masks retained entries (evicted values are re-redacted before retirement).
+- Settings save for restart only; no hot auth/rebind or secret/path readback.
+  TLS presence does not prove startup file loading. Cookie-only sessions,
+  not bearer credentials, protect the API (loopback-only open mode unchanged).
+- Route diagnostics permit disabled/dead tunnel endpoints but reject invalid
+  targets and forbidden local/private literals/names before dialing. They
+  change no health/traffic/latency/registry state; DNS resolution remains with
+  the provider and the tunnel Worker's DNS-rebinding risk is unchanged.
+- Provider fetch egress remains disabled. Cloudflare deploy UI, bulk/sort UI
+  controls, file picker, sticky registry name column and exact 960/640px
+  layouts/full-screen sheets remain unimplemented. M7 packaging is planned.
+- Retained review gaps remain: Task 6 admission test timing assumptions;
+  Task 8 exact upgrade-failure/already-latched handoff schedules have inspection
+  rather than deterministic integration coverage; Task 10 registration race
+  test does not observe the internal publication interval and nonsensitive
+  Debug reentry has no dedicated regression. Task 3's historical log-capture
+  flake was fixed in Task 10 and passed fresh; none of these limits was silently
+  fixed or broadened into approval by Task 17.

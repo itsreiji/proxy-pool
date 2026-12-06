@@ -1,17 +1,21 @@
 # API specification
 
-Status: proxy client API and Worker relay protocol implemented (M1-M4); CLI
+Status: proxy client API and Worker relay protocol implemented (M1-M4, listeners M6); CLI
 implemented for `init`, `run`, `check` and `deploy vercel`; web API implemented
-(M5, section 4). Behavior still planned is labeled `Planned (M6-M7)`.
+(M5-M6, section 4). Remaining planned behavior is labeled below.
 Production provider fetch egress is disabled (section 2.7).
 
 ## 1. Proxy client API (implemented)
 
 ### 1.1 Listener and request forms
 
-The HTTP proxy listens on `[proxy].bind` (default `127.0.0.1:3333`), HTTP/1.1
-with keep-alive and a `max_connections` semaphore. The HTTPS and SOCKS5
-listeners are `Planned (M6)`; `run` serves the HTTP listener only.
+HTTP, HTTPS and SOCKS5 share `[proxy].bind` (default `127.0.0.1:3333`), each
+gated by its protocol flag with no fallthrough when disabled. HTTP/HTTPS use
+HTTP/1.1 with keep-alive; HTTPS terminates TLS with the configured cert/key
+and no ALPN. One `max_connections` semaphore covers admission, negotiation and
+setup. Detached CONNECT tunnels release admission only after HTTP upgrade or
+the SOCKS5 success reply and handoff. Negotiation and pending SOCKS5 work are
+bounded and shutdown-aware.
 
 | Form | Example | Handling |
 | --- | --- | --- |
@@ -22,7 +26,7 @@ listeners are `Planned (M6)`; `run` serves the HTTP listener only.
 
 ### 1.2 Authentication
 
-Auth applies to every request when `[proxy].password_hash` is set; when it is
+HTTP auth applies to every request when `[proxy].password_hash` is set; when it is
 none (loopback only), requests pass without credentials. The only accepted
 header is `Proxy-Authorization: Basic <base64>`.
 
@@ -43,6 +47,17 @@ Failure response:
 | Status | Headers | Body |
 | --- | --- | --- |
 | `407 Proxy Authentication Required` | `Proxy-Authenticate: Basic realm="proxy-pool"` | empty |
+
+SOCKS5 requires offered method 2 (RFC 1929) when a password hash is configured,
+otherwise offered method 0. No compatible method gets [5,255] and close; it
+never downgrades configured auth. RFC 1929 compares the username in constant
+time and runs Argon2id verification regardless of the username result. Failure
+gets [1,1] and close. CONNECT accepts IPv4, safe nonempty ASCII domains (passed
+unchanged to the Worker without local resolution), and IPv6, with a nonzero
+port. BIND/UDP/unknown commands get reply 7; unsupported address types get 8;
+malformed requests and route failures get 1, except setup timeouts get 6.
+CONNECT success gets 0. Request replies use bound address `0.0.0.0:0` and the
+same `socks5` binding, fail-closed routing and shared retry pipeline as HTTP.
 
 ### 1.3 Responses
 
@@ -94,13 +109,17 @@ failure is 502. After the 200 reply, bytes are copied in both directions until
 either side closes or shutdown is signalled.
 
 With `[[pools]]` configured, CONNECT is routed by binding
-(`resolve("http")`): a bound pool selects among its enabled, healthy,
+(`resolve(listener.id())`; detection supplies `http`, `https` or `socks5`): a bound
+pool selects among its enabled, healthy,
 tunnel-capable members, sharing one `connect_timeout_ms` budget across at most
 8 attempts and at most `1 + max_retries` tries per endpoint. A failure before
 the Worker confirms the target may fail over; a confirmed tunnel is never
 replayed. An unbound or unusable pool is 502, never a direct connection, unless
 the binding sets `allow_legacy_fallback = true`. When no pools are configured
 the `[relay]` path above still applies.
+
+Binding clients accepted by the management API are `*`, `http`, `https` and
+`socks5`. Accepting a binding id does not enable that listener protocol.
 
 ## 2. Worker relay protocol (implemented)
 
@@ -328,7 +347,7 @@ Logging uses `RUST_LOG` through `EnvFilter`, default `info`.
 PLAN 8 also lists `--log-level` and `--json`; these are not implemented
 today. `--no-web` is implemented.
 
-## 4. Web API (implemented M5)
+## 4. Web API (implemented M5, observability and settings edits M6)
 
 The axum server listens on `[web].bind` (default `127.0.0.1:8787`) and serves
 the Dioxus client-side bundle plus a JSON API under `/api`. `proxy-pool run`
@@ -361,12 +380,16 @@ client-side rendering has no SSR benefit, and REST is testable with
 | `POST /api/login` | Log in and set the session cookie |
 | `POST /api/logout` | Clear the session cookie |
 | `GET /api/session` | Current user and expiry (`SessionInfo`) |
-| `GET /api/overview` | Traffic totals and one row per endpoint |
+| `GET /api/overview` | Legacy endpoint totals and full since-start traffic route rows |
+| `GET /api/connections` | Live dispatches, ordered by connection id |
+| `GET /api/logs` | Redacted in-memory logs, newest first, minimum level and limit filters |
+| `GET /api/logs/download` | Chronological redacted logs as a text attachment |
 | `GET /api/endpoints` | Registry rows; filters `q`, `kind`, `enabled`, `health`, `sort`, `order` |
 | `POST /api/endpoints` | Create a manual endpoint |
 | `PATCH /api/endpoints/{id}` | Edit; blank auth keeps the stored secret |
 | `DELETE /api/endpoints/{id}` | 409 while a pool or binding uses it |
 | `POST /api/endpoints/{id}/test` | Manual health probe; reports only |
+| `POST /api/endpoints/{id}/route-test` | Open and close one diagnostic tunnel; reports only |
 | `POST /api/endpoints/bulk` | Enable, disable or test a set of ids |
 | `GET /api/pools` | Pools with members |
 | `POST /api/pools` | Create a pool |
@@ -377,13 +400,16 @@ client-side rendering has no SSR benefit, and REST is testable with
 | `PUT /api/bindings/{client}` | Replace a binding (ordered pool ids, legacy fallback) |
 | `DELETE /api/bindings/{client}` | Remove a binding |
 | `GET /api/settings` | Listener, credential presence, relay and version summary |
+| `PATCH /api/settings/proxy` | Save proxy listener and credential edits for restart |
+| `PATCH /api/settings/web` | Save web listener and credential edits for restart |
 | `GET /api/export` | Config as TOML; secrets only when explicitly confirmed |
 | `POST /api/import` | Merge endpoints, pools and bindings from TOML |
 | `POST /api/deploy/vercel` | Deploy the Vercel fetch relay and register the endpoint |
 | `GET /healthz` | Unauthenticated liveness |
 
-`GET /api/connections` and `GET /api/logs` are M6: no connection registry or
-log buffer exists in M5, so the routes are not mounted.
+Connections, logs and log downloads use the same session guard as the other
+protected API routes, including the loopback-only open mode. Bearer-only
+requests do not authenticate: the existing guard accepts the session cookie.
 
 ### 4.3 Resources and DTOs
 
@@ -397,7 +423,7 @@ log buffer exists in M5, so the routes are not mounted.
   `kind` is `cloudflare` or `vercel`; `enabled` is `true` or `false`; `health`
   is `unknown`, `healthy` or `dead`; `sort` is `name`, `id`, `kind` or `health`;
   `order` is `asc` or `desc`. An invalid value is a 400.
-- Binding clients accepted in M5: `*` and `http`. Any other client is a 400
+- Binding clients accepted: `*`, `http`, `https` and `socks5`. Any other client is a 400
   naming the accepted set.
 - `POST /api/endpoints/bulk` takes `{ids, action}` with `action` `enable`,
   `disable` or `test`, and returns one `{id, status, latency_ms, error}` per
@@ -406,6 +432,43 @@ log buffer exists in M5, so the routes are not mounted.
   `PoolTestReport {pool_id, members: [{endpoint_id, endpoint_name, status,
   latency_ms, error}]}`. A pool test probes at most four members at a time.
   Both never write routing health.
+- `POST /api/endpoints/{id}/route-test` accepts
+  `RouteTestRequest {host?: string, port?: u16}` as a JSON object. Omitted or
+  null fields default independently to `example.com` and `443`. The host is
+  an ASCII DNS hostname (labels of 1..=63 alphanumeric/hyphen characters,
+  no leading/trailing hyphen, at most 253 bytes excluding one optional final
+  dot), IPv4 literal, or IPv6 literal (bare or bracketed). It is not a URL or
+  authority: credentials, paths, query/fragment, explicit port in `host`,
+  whitespace, controls, zone ids and non-ASCII input are refused. Port zero,
+  invalid JSON/types, duplicate or unknown fields return non-reflecting 400
+  envelopes.
+- Route tests require a known endpoint (otherwise 404) with `tunnel`
+  capability (otherwise 400). Like the manual health test, an explicit test
+  may use a disabled or unhealthy endpoint, independently of pool eligibility;
+  it never enables the endpoint. The target guard refuses localhost and its
+  subdomains case-insensitively, including a final dot, local-only names under
+  `local`, `home.arpa` and `internal`, metadata names (`metadata`,
+  `metadata.google`, `instance-data` and their subdomains),
+  and the tunnel Worker's rejected IP ranges and numeric aliases (section 2.5).
+  Metadata/platform addresses `168.63.129.16` and `192.0.0.192` are also refused.
+  The same IPv4 policy applies to mapped, compatible, translated and NAT64 IPv6
+  forms. Documentation ranges, including `203.0.113.10` and `2001:db8::/32`,
+  remain allowed; this is not the fetch policy's stricter public-address test.
+- A valid route test returns HTTP 200 with
+  `RouteTestReport {ok: bool, latency_ms: u64, error: string | null}`, including
+  when the tunnel fails or times out. It opens exactly one `WsTunnel` through
+  the selected endpoint, using its unchanged URL, credentials and `timeout_ms`
+  as a deadline covering the whole setup, then drops the tunnel without sending
+  application payload. There are no retries, failover or direct fallback.
+  Success has a null error; failures use fixed sanitized messages, never raw
+  provider text, URLs or credentials. No health, traffic, latency/EWMA,
+  in-flight, pool counters or connection-registry entries are written.
+- Route tests use the existing session-cookie and same-origin guards, including
+  loopback-only open mode. The server does not resolve target hostnames. The
+  Worker/provider remains responsible for DNS and connection-time destination
+  enforcement; the tunnel Worker's hostname-only guard has the residual DNS
+  rebinding risk described in section 2.5. This API does not establish a new
+  DNS safety guarantee.
 - The Vercel deploy request is `DeployVercelRequest {project, origins,
   endpoint_name, token}`. The token is used once, never stored in the config
   and never returned; `Debug` redacts it. The response is
@@ -414,7 +477,76 @@ log buffer exists in M5, so the routes are not mounted.
   proxy, relay}`. Credentials and TLS files appear as presence flags
   (`has_password`, `has_token`, `has_pass`, `has_tls_cert`, `has_tls_key`),
   never as values or paths.
+- The safe listener summaries also include saved `proxy.connect_timeout_ms`
+  and `web.jwt_ttl_minutes`, so editable fields do not invent defaults. The
+  shared PATCH DTOs serialize only present fields; kept passwords and paths
+  are omitted by the UI.
+- Both settings PATCH routes return that same safe `SettingsSummary` for the
+  saved config. Proxy input fields are `bind`, `http`, `https`, `socks5`,
+  `username`, `password`, `tls_cert`, `tls_key`, `connect_timeout_ms`, and
+  `max_connections`. Web input fields are `bind`, `username`, `password`, and
+  `jwt_ttl_minutes`. All fields are optional; omitted or null fields keep their
+  stored values. `max_connections` must be 1..=1,000,000 and `jwt_ttl_minutes`
+  1..=10,080, enforced by `Config::validate` for API edits and config loads. An empty password keeps the hash; a nonempty value is hashed
+  with Argon2id and is never returned. Empty TLS path strings clear the path;
+  nonempty strings set it. TLS files are loaded on restart, not during the edit.
+- Settings inputs reject unknown fields, including `jwt_secret` and
+  `password_hash`, with a non-reflecting 400. Malformed JSON, invalid field
+  types and invalid IP socket addresses also return non-reflecting 400 envelopes.
+  The resulting schema-1 config is validated and atomically saved before it is
+  published in memory. Validation or save failure leaves disk and memory
+  unchanged; save failures return a non-reflecting 500.
+- All listener edits, including web credentials and session TTL, apply only
+  after restart. The running listener and auth state are not refreshed: current
+  sessions remain valid, and login continues to use the startup credentials
+  until restart. The stored JWT secret is unchanged by these edits.
 - `ImportReport {imported_endpoints, imported_pools, imported_bindings}`.
+- `Overview` retains `totals`, `endpoints` and `generated_at`, and adds
+  `routes: Vec<TrafficRow>`. Legacy `totals` still sum retained endpoint stats,
+  with the mean of sampled endpoint latencies; they do not include direct traffic.
+- `TrafficRow` is `{route, kind, id, upload_bytes, download_bytes, attempts,
+  known_upload_attempts, complete_download_attempts, send_failures,
+  cancelled_downloads, download_errors}`. Counters are unsigned 64-bit integers.
+  Rows are ordered: `Overall` (`kind: "overall"`, null id), the union of
+  configured and retained pool rows sorted by id
+  (`Pool <configured-name-or-id>`, `kind: "pool"`), `Direct`
+  (`kind: "direct"`, null id), configured endpoints in configuration order
+  (their name, `kind: "endpoint"`), then retained endpoint ids absent from config
+  sorted by id (`Removed <id>`, `kind: "removed"`). Pool and endpoint ids are
+  non-null; removed pool counters remain pool rows. Overview reads never mutate
+  shared counter registries: configured ids missing runtime counters render
+  zero snapshots without inserting entries. Existing runtime entries survive
+  removal; never-used dynamic ids need not persist as removed rows. All counters
+  reset on restart.
+- Route counters are separate cuts: after writers quiesce, overall equals
+  direct plus all retained pool subtotals. Endpoint rows are not a pool sum:
+  an endpoint may be shared by several pools. Active snapshots are not an
+  atomic transaction across rows or columns.
+- `ConnectionSummary` is `{id, client, listener, target, pool, endpoint, state,
+  duration_ms, up_bytes, down_bytes}`. Targets are already sanitized host:port,
+  never credential-bearing URLs. Connecting and active dispatches are listed;
+  dropping the dispatch owner removes its row. Route ids are initially null.
+  The registry holds at most 4096 dispatches. Overflow omits a row and increments
+  the dropped-entry counter, but never blocks the connection or its traffic counts.
+- `LogEntrySummary` is `{timestamp_ms, level, target, message}`. `timestamp_ms`
+  is Unix milliseconds; entries come from the shared redacted buffer, newest
+  first. `level` is a case-insensitive minimum threshold: `trace`, `debug`,
+  `info`, `warn` or `error`. Omitted level includes all buffered levels.
+  `limit` defaults to 200; unsigned integer values are clamped to 1..=1000.
+  Invalid levels or limits return a non-reflecting 400 error envelope.
+- Log download accepts the same level filter and renders all matching retained
+  entries, oldest first, without the JSON listing's default 200 limit. Fields
+  containing CR/LF are escaped as `\\r`/`\\n`. It returns
+  `Content-Type: text/plain; charset=utf-8` and
+  `Content-Disposition: attachment; filename="logs.txt"`. Empty buffers yield an
+  empty JSON array or empty attachment respectively.
+- The shared buffer retains 1000 entries with messages capped at 4096 bytes.
+  Its tracing layer captures DEBUG and higher independently of stderr's
+  `RUST_LOG` (default info); selecting Trace cannot recover uncaptured events.
+  Sensitive field names and registered secret values are masked in the buffer,
+  not by the standard stderr formatter. Do not infer that arbitrary dependency
+  TRACE diagnostics on stderr are scrubbed. No credentials belong in query
+  parameters or download URLs; these APIs authenticate with the session cookie.
 
 ### 4.4 Export and import
 
@@ -437,7 +569,7 @@ merges endpoints, pools and bindings by id and returns 409 on a duplicate id,
 name or binding client without writing anything. It never applies imported
 `[web]`, `[proxy]` or `[relay]` sections. An endpoint with empty credentials
 is refused with a 400 that names the endpoint, because a redacted export
-cannot be imported as is. Binding clients are checked against the M5
+cannot be imported as is. Binding clients are checked against the current
 allowlist.
 
 ### 4.5 Errors
@@ -455,10 +587,21 @@ credential, request URL with query, or raw provider error in the message.
 | 429 | `rate_limited` | Login rate limit; carries `Retry-After` |
 | 500 | `internal` | A failure on the server side |
 
-### 4.6 M5 scope
+### 4.6 M6 console scope and remaining work
 
-- The listeners and credentials view is read-only; editing and rotation are
-  M6 with the HTTPS/SOCKS5 listeners.
-- `/api/connections`, `/api/logs` and the logs tab are M6.
-- The end-to-end route test is M6.
-- The traffic card is reduced (see `docs/specs/SRS.md` FR-066 and FR-100).
+- The listeners and credentials view edits proxy/web settings and rotates
+  write-only passwords. Every edit applies after restart, not as hot auth or
+  live rebind. TLS certificate/key presence is returned, never path readback.
+- `/api/connections`, `/api/logs` and `/api/logs/download` are implemented in M6
+  Task 11. The connections UI ships in M6 Task 14; the process-wide endpoint
+  Logs tab and authenticated, minimum-level Download ship in Task 15.
+- The route-test API is implemented in M6 Task 13. Task 15 adds the console
+  control for tunnel-capable endpoints, including disabled/dead endpoints;
+  its result does not update routing health or traffic counters.
+- The M6 Task 14 traffic card consumes the full route rows from Task 11
+  (see `docs/specs/SRS.md` FR-066 and FR-100), with manual refresh, no timer.
+- Local implementation and automated fixtures do not approve a real provider,
+  deployment or live magpie client. Provider fetch egress remains disabled;
+  Cloudflare deployment UI, proxy-auth rate limiting, JSON logs, the legacy
+  body deadline and daily persistence remain deferred/partial/open as recorded
+  in the SRS and verification document.

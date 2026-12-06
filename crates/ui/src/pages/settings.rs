@@ -347,10 +347,10 @@ mod tests {
         let json = r#"{
             "version": "0.1.0",
             "log_level": "info",
-            "web": {"bind": "127.0.0.1:8787", "username": "operator", "has_password": true},
+            "web": {"bind": "127.0.0.1:8787", "username": "operator", "has_password": true, "jwt_ttl_minutes": 720},
             "proxy": {"bind": "127.0.0.1:8080", "http": true, "https": false, "socks5": false,
                       "username": "proxy-user", "has_password": true, "has_tls_cert": true,
-                      "has_tls_key": false, "max_connections": 512},
+                      "has_tls_key": false, "connect_timeout_ms": 10000, "max_connections": 512},
             "relay": {"enabled": true, "has_token": true, "has_pass": false, "timeout_ms": 30000}
         }"#;
         let summary: SettingsSummary = serde_json::from_str(json).expect("the server shape parses");
@@ -358,11 +358,13 @@ mod tests {
         assert_eq!(summary.log_level, "info");
         assert_eq!(summary.web.bind, "127.0.0.1:8787");
         assert!(summary.web.has_password);
+        assert_eq!(summary.web.jwt_ttl_minutes, 720);
         assert!(summary.proxy.http);
         assert!(!summary.proxy.https);
         assert!(summary.proxy.has_tls_cert);
         assert!(!summary.proxy.has_tls_key);
         assert_eq!(summary.proxy.max_connections, 512);
+        assert_eq!(summary.proxy.connect_timeout_ms, 10_000);
         assert!(summary.relay.has_token);
         assert_eq!(summary.relay.timeout_ms, 30_000);
     }

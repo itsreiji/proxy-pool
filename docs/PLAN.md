@@ -1,6 +1,6 @@
 # proxy-pool - concrete implementation plan
 
-Status: M1-M4 implemented (foundation, Cloudflare tunnel, pool core, fetch relay and Vercel deploy) with provider fetch egress still disabled by the safety gate; M5 (web UI) implemented with the M6 deferrals recorded in `docs/specs/SRS.md`; M6-M7 planned.
+Status: M1-M6 implemented locally, including shared-bind HTTP/HTTPS/SOCKS5, traffic/connections/log views, route tests and restart-only listener/credential editing. No real-provider/live-client approval is inferred; provider fetch egress stays disabled. M7 planned. FR-047 legacy body deadline remains partial/planned, FR-086 proxy-auth rate limiting partial, FR-095 JSON logs planned, daily persistence open; Cloudflare deploy UI, bulk/sort UI, file picker and exact 960/640px layouts remain unimplemented (see SRS, UI-UX-SPEC and `docs/verification.md`).
 
 ## 1. Goal
 
@@ -252,7 +252,7 @@ From `internal/gui/assets/pools.js`, `internal/gui/proxy_pools.go` and
 ### 6.1 Payload traffic card
 6.1.1 Per-route rows: overall, pool subtotal, direct (not through a pool), each endpoint, removed endpoints by id.
 6.1.2 Columns: route, submitted upload, read download, attempts, known uploads/attempts, complete downloads/attempts, send failures, cancelled downloads, download errors.
-6.1.3 Notes: totals since start, reset on restart, unknown-length bodies count as attempts without bytes, health tests not counted.
+6.1.3 Notes: totals since start, reset on restart, health tests not counted. Approved M6 design section 6 supersedes the older unknown-length omission: actual submitted/read payload data frames count for both known- and unknown-length bodies; headers and trailers do not. Known upload length is flagged per attempt. After writers quiesce, overall = direct + pool subtotals; concurrent snapshots are not atomic. Endpoint rows are an independent cut because endpoints may be shared across pools.
 6.1.4 Refresh button (no timer), busy state, error state.
 6.1.5 Divergence: we can also count real wire bytes per connection, and persist daily totals (opt-in), since we are the proxy itself.
 
@@ -308,8 +308,8 @@ From `internal/gui/assets/pools.js`, `internal/gui/proxy_pools.go` and
 - Pages:
   1. Login.
   2. Proxy pools (default): traffic card + registry table (section 6).
-  3. Endpoints detail (M5 tabs: overview, traffic; logs are M6).
-  4. Listeners & credentials (read-only in M5: proxy bind, HTTP/HTTPS/SOCKS5 state, proxy user, web user, credential presence, TLS presence). Editing and rotation are M6.
+  3. Endpoints detail (Overview, Traffic and process-wide Logs tabs; manual tunnel route test in Overview).
+  4. Listeners & credentials (editable proxy/web forms, password rotation, TLS presence with write-only paths; all saved edits apply after restart, including auth and session TTL).
   5. Bindings: client/listener -> ordered pools, legacy fallback toggle.
   6. Settings: theme, log level, export/import, about/version.
 - UI framework: Dioxus (web, client-side rendering), routes with `dioxus-router`; see 4.2.
@@ -369,8 +369,8 @@ Global flags in the design: `--config <path>`, `--bind`, `--no-web`, `--log-leve
 2. **M2 - Cloudflare tunnel**: Worker WS template, `connect()`, handshake, WsTunnel transport, end-to-end CONNECT through one Worker.
 3. **M3 - Pool core**: endpoints, pools, bindings, strategies, health monitor, failover, concurrency, timeouts.
 4. **M4 - Fetch relay + Vercel**: fetch protocol, Vercel deploy, capability gating. Implemented locally; provider fetch egress remains disabled by the safety gate.
-5. **M5 - Web UI (Dioxus)**: `dx` setup, login/JWT route, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages, embedded bundle in the binary. Implemented; connections, logs, listener editing, byte-accurate traffic and the route test are M6.
-6. **M6 - SOCKS5 + HTTPS listener + traffic/log detail**.
+5. **M5 - Web UI (Dioxus)**: `dx` setup, login/JWT route, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages, embedded bundle in the binary. Implemented; original M6 deferrals are now shipped except the remaining items in the status line.
+6. **M6 - SOCKS5 + HTTPS listener + traffic/log detail**: implemented locally with automated Rust/release-build evidence and scoped Chromium fixtures, not provider/deployment/live-client acceptance. Remaining partial/planned work is named in the status line and SRS.
 7. **M7 - Packaging**: static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd.
 
 ## 13. Open decisions
@@ -380,6 +380,6 @@ Global flags in the design: `--config <path>`, `--bind`, `--no-web`, `--log-leve
 3. Worker script language: plain JS vs TypeScript with a build step.
 4. Single binary with embedded UI (default) vs an optional external asset directory.
 5. Tunnel framing: JSON handshake vs fully binary (default: binary after a small JSON handshake).
-6. Does the HTTPS listener ship in M1 or M6 (default M6)?
+6. HTTPS listener milestone: answered by M6 (implemented locally).
 
 Decided: UI stack is Dioxus web with client-side rendering (section 4.2).

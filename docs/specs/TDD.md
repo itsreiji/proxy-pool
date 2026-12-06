@@ -1,6 +1,7 @@
 # Technical Design Document
 
-Status: design of the mechanisms in M1-M4, plus the planned designs for M5-M7.
+Status: design of the locally implemented mechanisms through M6, plus explicit
+deferrals and planned M7 packaging. Provider fetch egress remains disabled.
 It records what was chosen, why, and what was rejected. The spec is
 `docs/PLAN.md`; the as-built details are in `LLD.md`.
 
@@ -48,9 +49,11 @@ Worker's public certificate verifies without relying on the host trust store.
 Tradeoffs: a private or enterprise CA cannot sign the relay endpoint without a
 code change to load extra roots, and `ring` rather than `aws-lc-rs` keeps the
 build simple (no CMake or NASM). `native-tls` was rejected for platform-varying
-behavior and a runtime OpenSSL dependency. The HTTPS proxy listener (Planned
-M6) is the reverse case: it will serve a user-provided certificate and key from
-`proxy.tls_cert`/`proxy.tls_key`, already modeled and validated in `ProxyConfig`.
+behavior and a runtime OpenSSL dependency. The M6 HTTPS proxy listener is the
+reverse case: it serves a user-provided PEM chain and key from
+`proxy.tls_cert`/`proxy.tls_key`, loaded once at startup using tokio-rustls/ring
+with no ALPN. This terminates client-to-proxy TLS, not opaque target TLS inside
+CONNECT. Invalid/missing material fails startup with safe path-only diagnostics.
 
 ## 3. Streaming adapter
 
@@ -152,8 +155,9 @@ Pool core (M3, implemented): endpoints, pools and bindings as in `docs/PLAN.md` 
 seven strategies (`round-robin`, `random`, `least-used`, `weighted`, `sticky`,
 `latency`, `session`) over enabled, healthy, capability-matching endpoints;
 bounded selection (at most 8 attempts); fail closed rather than falling back to
-direct; replay only when the request was never sent; a whole-request deadline;
-per-endpoint and per-listener concurrency caps; health statuses `unknown`,
+direct; replay only when the request was never sent; shared CONNECT setup
+budgets and fetch whole-request deadlines (legacy response-body reads remain
+unbounded, FR-047 partial/planned); per-endpoint and shared-bind admission caps; health statuses `unknown`,
 `healthy`, `dead` with backoff, never flipping `enabled`.
 
 Fetch relay and Vercel (M4, implemented locally; provider egress disabled and
@@ -165,11 +169,48 @@ endpoint fails explicitly.
 
 Web UI (M5): Dioxus web with client-side rendering, served by axum; login
 checks Argon2id and issues an HS256 JWT in an HttpOnly, SameSite=Strict cookie;
-server functions and the CLI share types from `core`; the built WASM bundle is
+JSON REST handlers, the console and CLI share types from `core`; the built WASM bundle is
 embedded in the binary. Styling follows `DESIGN.md`.
 
-SOCKS5 and HTTPS listeners (M6): RFC 1929 user/pass, and a TLS listener using
-the configured certificate and key. Packaging (M7): static x86_64 and aarch64
+SOCKS5 and HTTPS listeners (M6, implemented locally): one shared bind peeks the
+first byte without consuming it: TLS 0x16, SOCKS5 0x05, otherwise HTTP. Each
+flag independently gates its protocol; disabled protocols never fall through.
+Bounded per-client negotiation avoids a silent client's blocking the accept
+loop. One semaphore covers admission/setup until tunnel handoff. SOCKS5 CONNECT
+uses RFC 1929 when configured and the shared HTTP CONNECT opener for listener
+bindings, fail-closed routing, deadlines/retries, endpoint permits and stats.
+BIND/UDP ASSOCIATE are refused. Separate ports and a duplicated SOCKS routing
+pipeline were rejected to preserve schema 1 and one routing authority.
+
+M6 observability uses one shared runtime for proxy and console. Tunnel bytes
+are counted at successful upstream IO and finalized by RAII on close/error/
+shutdown/drop; fetch/legacy wrappers count submitted/read data frames even
+for unknown-length bodies. Headers/trailers/probes do not count. One dispatch
+row survives retries and streaming; the 4096-entry registry can omit overflow
+rows without losing traffic. Aggregate equality holds only after quiescence;
+shared endpoints are an independent cut, not a pool subtotal decomposition.
+Memory-only totals and manual Refresh avoid claiming persistence or atomic
+live snapshots.
+
+The process-wide tracing buffer captures DEBUG independently of stderr
+`RUST_LOG`, holds 1000 entries and caps messages at 4096 bytes. Sensitive field
+masking and exact registered-value masking are defense in depth, not universal
+stderr/dependency TRACE sanitization. API snapshots/filter/download read that
+buffer; JSON output is still planned. Log targets have no absolute byte cap;
+the secret registry is bounded to 512 values / 256 KiB with pinned active
+config values (the caps win if the active set alone exceeds them) and LRU
+retirement that
+re-redacts retained entries first, and registration masks prior entries too.
+
+Settings edits validate and atomically persist for restart, including web auth
+and TTL; no hot auth or live rebind is implied. Passwords and TLS paths are
+write-only. Task 16 FIX1 separates app-root secret-free completion/restart
+notification from scoped form updates to survive in-app navigation without
+retaining stale form callbacks. Route diagnostics open/close exactly one
+tunnel, allow explicit disabled/dead endpoints and never change traffic/health;
+strict target/literal guards do not fix the Worker's DNS-rebinding limitation.
+
+Packaging (M7, planned): static x86_64 and aarch64
 Linux binaries, checksums, `cargo install`, docs and a systemd unit.
 
 ## 9. Open questions
@@ -184,4 +225,4 @@ From `docs/PLAN.md` section 13, with current status:
 4. Single binary with embedded UI versus external assets: open; embedded is the
    plan's default.
 5. Tunnel framing: answered by M2, a small JSON handshake then binary data.
-6. HTTPS listener milestone: open; the plan's default is M6.
+6. HTTPS listener milestone: answered by M6, implemented locally.

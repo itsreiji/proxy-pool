@@ -7,7 +7,7 @@
 use dioxus::prelude::*;
 use proxy_pool_core::{
     api::{AuthInput, EndpointCreate, EndpointSummary, EndpointUpdate},
-    config::{Capability, EndpointKind},
+    config::{Capability, EndpointKind, MAX_ENDPOINT_CONCURRENT},
 };
 
 use crate::{
@@ -338,7 +338,7 @@ pub fn validate_create(form: &EndpointForm) -> Result<EndpointCreate, Vec<FieldE
         &form.max_concurrent,
         32,
         1,
-        65_535,
+        MAX_ENDPOINT_CONCURRENT as u64,
     );
     let health_interval_s = numbers(
         "health_interval_s",
@@ -398,7 +398,7 @@ pub fn validate_update(form: &EndpointForm, _id: &str) -> Result<EndpointUpdate,
         "Max concurrent",
         &form.max_concurrent,
         1,
-        65_535,
+        MAX_ENDPOINT_CONCURRENT as u64,
     );
     let health_interval_s = number(
         "health_interval_s",
@@ -710,6 +710,7 @@ pub fn EndpointDialog(
                             class: "input mono",
                             r#type: "number",
                             min: "1",
+                            max: "{MAX_ENDPOINT_CONCURRENT}",
                             value: "{current.max_concurrent}",
                             oninput: move |event| form.set(EndpointForm { max_concurrent: event.value(), ..form() }),
                         }
@@ -871,6 +872,28 @@ mod tests {
             Some(Vec::new()),
             "clearing the field removes every origin"
         );
+    }
+
+    #[test]
+    fn concurrency_above_the_cap_is_rejected_before_submit() {
+        let form = EndpointForm {
+            name: "relay".into(),
+            endpoint: "https://relay.example".into(),
+            token: "dummy-token-value".into(),
+            max_concurrent: (MAX_ENDPOINT_CONCURRENT + 1).to_string(),
+            ..EndpointForm::default()
+        };
+        let errors = validate_create(&form).expect_err("over the cap is rejected");
+        assert!(
+            errors.iter().any(|error| error.field == "max_concurrent"),
+            "the max_concurrent field is named: {errors:?}"
+        );
+
+        let form = EndpointForm {
+            max_concurrent: MAX_ENDPOINT_CONCURRENT.to_string(),
+            ..form
+        };
+        assert!(validate_create(&form).is_ok(), "the cap itself is accepted");
     }
 
     #[test]

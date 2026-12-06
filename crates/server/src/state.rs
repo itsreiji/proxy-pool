@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use proxy_pool_core::{config::Config, error::Error};
+use proxy_pool_core::{config::Config, error::Error, observability::LogBuffer};
 use proxy_pool_proxy::pool::SharedRuntime;
 
 use crate::{auth::AuthState, error::ApiError};
@@ -23,18 +23,14 @@ pub struct AppState {
     pub version: &'static str,
 }
 
-// `SharedRuntime` holds two `Arc`s and `AuthState` shares its rate limiter;
-// cloning the state shares them rather than rebuilding them.
+// Clones share the whole runtime and the auth rate limiter.
 impl Clone for AppState {
     fn clone(&self) -> Self {
         Self {
             auth: self.auth.clone(),
             config: Arc::clone(&self.config),
             config_path: self.config_path.clone(),
-            shared: SharedRuntime {
-                health: Arc::clone(&self.shared.health),
-                stats: Arc::clone(&self.shared.stats),
-            },
+            shared: self.shared.clone(),
             started: self.started,
             version: self.version,
         }
@@ -67,9 +63,13 @@ impl AppState {
         path: PathBuf,
         shared: &SharedRuntime,
     ) -> Result<Self, Error> {
+        shared.logs.register_config_secrets(&config);
         let store = ConfigStore {
             config: Arc::new(RwLock::new(config)),
             path: path.clone(),
+            logs: Some(Arc::clone(&shared.logs)),
+            #[cfg(test)]
+            after_register: None,
         };
         let auth = AuthState::from_store(&store)
             .map_err(|error| Error::Invalid(format!("web auth: {error}")))?;
@@ -77,10 +77,7 @@ impl AppState {
             auth,
             config: store.config,
             config_path: path,
-            shared: SharedRuntime {
-                health: Arc::clone(&shared.health),
-                stats: Arc::clone(&shared.stats),
-            },
+            shared: shared.clone(),
             started: Instant::now(),
             version: env!("CARGO_PKG_VERSION"),
         })
@@ -91,6 +88,9 @@ impl AppState {
         ConfigStore {
             config: Arc::clone(&self.config),
             path: self.config_path.clone(),
+            logs: Some(Arc::clone(&self.shared.logs)),
+            #[cfg(test)]
+            after_register: None,
         }
     }
 }
@@ -108,6 +108,11 @@ impl AppState {
 pub struct ConfigStore {
     config: Arc<RwLock<Config>>,
     path: PathBuf,
+    logs: Option<Arc<LogBuffer>>,
+    /// Test-only observation point inside the mutation window, after the
+    /// candidate secrets are registered and before validation/save/publish.
+    #[cfg(test)]
+    after_register: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ConfigStore {
@@ -132,11 +137,32 @@ impl ConfigStore {
         let mut guard = self.write();
         let mut candidate = guard.clone();
         let value = mutate(&mut candidate)?;
-        candidate.validate().map_err(ApiError::from)?;
-        candidate.save(&self.path).map_err(|error| {
+        // Register before diagnostics or publication; failed candidates may
+        // leave harmless extra redactions, but never a window for a raw value.
+        if let Some(logs) = &self.logs {
+            logs.register_config_secrets(&candidate);
+        }
+        #[cfg(test)]
+        if let Some(after_register) = &self.after_register {
+            after_register();
+        }
+        if let Err(error) = candidate.validate().map_err(ApiError::from) {
+            // The rejected candidate never becomes active, so pin the running
+            // config again: its values can still appear in log lines.
+            if let Some(logs) = &self.logs {
+                logs.register_config_secrets(&guard);
+            }
+            return Err(error);
+        }
+        if let Err(error) = candidate.save(&self.path) {
             tracing::error!(%error, "failed to save the config");
-            ApiError::Internal("failed to save the config".into())
-        })?;
+            // The rejected candidate never becomes active, so pin the running
+            // config again: its values can still appear in log lines.
+            if let Some(logs) = &self.logs {
+                logs.register_config_secrets(&guard);
+            }
+            return Err(ApiError::Internal("failed to save the config".into()));
+        }
         *guard = candidate;
         Ok(value)
     }
@@ -170,17 +196,70 @@ impl ConfigStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, sync::Arc, time::Instant};
+    use std::{
+        fmt, fs,
+        path::PathBuf,
+        sync::{Arc, Barrier},
+        time::Instant,
+    };
 
     use proxy_pool_core::{
         config::{Capability, Config, EndpointAuth, EndpointConfig},
         health::HealthStatus,
+        observability::{LogBuffer, LogLevel, MAX_REGISTERED_SECRETS},
     };
     use proxy_pool_proxy::pool::SharedRuntime;
     use tempfile::TempDir;
+    use tracing_subscriber::prelude::*;
 
     use super::ConfigStore;
     use crate::{ApiError, AppState};
+
+    struct BufferLayer {
+        logs: Arc<LogBuffer>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BufferLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = String::new();
+            event.record(&mut MessageVisitor(&mut message));
+            let level = match *event.metadata().level() {
+                tracing::Level::TRACE => LogLevel::Trace,
+                tracing::Level::DEBUG => LogLevel::Debug,
+                tracing::Level::INFO => LogLevel::Info,
+                tracing::Level::WARN => LogLevel::Warn,
+                tracing::Level::ERROR => LogLevel::Error,
+            };
+            self.logs.push(level, event.metadata().target(), &message);
+        }
+    }
+
+    struct MessageVisitor<'a>(&'a mut String);
+
+    impl MessageVisitor<'_> {
+        fn append(&mut self, field: &tracing::field::Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(field.name());
+            self.0.push('=');
+            self.0.push_str(value);
+        }
+    }
+
+    impl tracing::field::Visit for MessageVisitor<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.append(field, value);
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            self.append(field, &format!("{value:?}"));
+        }
+    }
 
     fn test_config() -> Config {
         let mut config = Config::default();
@@ -195,10 +274,16 @@ mod tests {
     }
 
     fn read_only_state() -> (TempDir, AppState) {
+        read_only_state_with(test_config())
+    }
+
+    fn read_only_state_with(config: Config) -> (TempDir, AppState) {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("a temp dir");
-        let state = test_state(&dir);
+        let path = dir.path().join("config.toml");
+        config.save(&path).expect("the config saves");
+        let state = AppState::load(path).expect("the state loads");
         // The config directory becomes unwritable, so the temp file for the
         // atomic save cannot be created. A directory at the temp path keeps
         // the failure deterministic even when the test runs as root, which
@@ -222,6 +307,371 @@ mod tests {
             },
             ..EndpointConfig::default()
         }
+    }
+
+    fn config_with_secrets() -> Config {
+        let mut config = test_config();
+        config.relay.token = format!("{:032x}", rand::random::<u128>());
+        config.relay.username = "operator".into();
+        config.relay.password = format!("{:032x}", rand::random::<u128>());
+        config.web.jwt_secret = Some(format!("{:064x}", rand::random::<u128>()));
+        let mut token_endpoint = manual_endpoint();
+        token_endpoint.auth = EndpointAuth::Token {
+            token: format!("{:032x}", rand::random::<u128>()),
+        };
+        let basic_endpoint = EndpointConfig {
+            id: "ep_fedcba9876543210".into(),
+            name: "secondary".into(),
+            auth: EndpointAuth::Basic {
+                user: "operator".into(),
+                pass: format!("{:032x}", rand::random::<u128>()),
+            },
+            ..manual_endpoint()
+        };
+        config.endpoints = vec![token_endpoint, basic_endpoint];
+        config
+    }
+
+    fn assert_config_values_masked(logs: &LogBuffer, config: &Config) {
+        let mut secrets = vec![config.relay.token.as_str(), config.relay.password.as_str()];
+        if let Some(secret) = &config.web.jwt_secret {
+            secrets.push(secret);
+        }
+        for endpoint in &config.endpoints {
+            secrets.push(match &endpoint.auth {
+                EndpointAuth::Token { token } => token,
+                EndpointAuth::Basic { pass, .. } => pass,
+            });
+        }
+        for secret in secrets.into_iter().filter(|secret| !secret.is_empty()) {
+            logs.push(LogLevel::Info, secret, secret);
+            let entries = logs.snapshot(None, 1);
+            assert!(
+                entries[0].target == "[redacted]" && entries[0].message == "[redacted]",
+                "configured values must be masked immediately in the shared buffer"
+            );
+            assert!(
+                !logs.render_text(None).contains(secret),
+                "downloads must not retain configured values"
+            );
+        }
+    }
+
+    #[test]
+    fn app_state_registers_supplied_config_secrets_with_an_existing_runtime() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let config = config_with_secrets();
+        let logs = Arc::new(LogBuffer::new());
+        let shared = SharedRuntime::with_logs(&test_config(), Arc::clone(&logs));
+        let state =
+            AppState::from_config_with_runtime(config, dir.path().join("config.toml"), &shared)
+                .expect("state with existing runtime");
+        assert!(Arc::ptr_eq(&state.shared.logs, &logs));
+        assert_config_values_masked(&logs, &state.store().snapshot());
+    }
+
+    #[test]
+    fn app_state_registers_generated_jwt_before_returning_and_preserves_restart_auth() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+        let config = state.store().snapshot();
+        assert!(
+            config
+                .web
+                .jwt_secret
+                .as_ref()
+                .is_some_and(|secret| secret.len() == 64)
+        );
+        assert_config_values_masked(&state.shared.logs, &config);
+        let token = state
+            .auth
+            .issue(std::time::SystemTime::now())
+            .expect("a local session")
+            .0;
+        let restarted = AppState::load(state.config_path.clone()).expect("state restarts");
+        assert!(
+            restarted.auth.verify(&token).is_some(),
+            "restart retains the persisted session key"
+        );
+        assert_config_values_masked(&restarted.shared.logs, &restarted.store().snapshot());
+    }
+
+    #[test]
+    fn config_store_registers_saved_and_retired_secrets_without_hot_reloading_auth() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let before = config_with_secrets();
+        let state = AppState::from_config(before.clone(), dir.path().join("config.toml"))
+            .expect("state starts");
+        let token = state
+            .auth
+            .issue(std::time::SystemTime::now())
+            .expect("a local session")
+            .0;
+        let candidate = config_with_secrets();
+        state
+            .clone()
+            .store()
+            .mutate(|config| {
+                *config = candidate.clone();
+                Ok(())
+            })
+            .expect("config saves");
+        assert_config_values_masked(&state.shared.logs, &candidate);
+        assert_config_values_masked(&state.shared.logs, &before);
+        let persisted = Config::load(&state.config_path).expect("persisted config");
+        assert!(
+            persisted == candidate,
+            "disk holds the candidate without printing its values"
+        );
+        assert!(
+            state.store().snapshot() == candidate,
+            "memory holds the persisted candidate"
+        );
+        assert!(
+            state.auth.verify(&token).is_some(),
+            "running auth is fixed until restart"
+        );
+        let restarted = AppState::load(state.config_path.clone()).expect("state restarts");
+        assert!(
+            restarted.auth.verify(&token).is_none(),
+            "restart applies the saved session key"
+        );
+    }
+
+    #[test]
+    fn config_store_failed_save_keeps_disk_memory_and_auth_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, state) = read_only_state();
+        let before = state.store().snapshot();
+        let token = state
+            .auth
+            .issue(std::time::SystemTime::now())
+            .expect("a local session")
+            .0;
+        let candidate = config_with_secrets();
+        let result = state.store().mutate(|config| {
+            *config = candidate.clone();
+            Ok(())
+        });
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .expect("the directory is writable again");
+        assert!(result.is_err(), "the blocked atomic save fails");
+        assert!(
+            state.store().snapshot() == before,
+            "failed save does not publish a candidate"
+        );
+        assert!(
+            Config::load(&state.config_path).expect("original file") == before,
+            "failed save preserves disk"
+        );
+        assert!(
+            state.auth.verify(&token).is_some(),
+            "failed save preserves running auth"
+        );
+        assert_config_values_masked(&state.shared.logs, &candidate);
+    }
+
+    #[test]
+    fn config_store_published_secrets_survive_registry_pressure() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+        let candidate = config_with_secrets();
+        state
+            .store()
+            .mutate(|config| {
+                *config = candidate.clone();
+                Ok(())
+            })
+            .expect("config saves");
+        for _ in 0..(MAX_REGISTERED_SECRETS * 2) {
+            state
+                .shared
+                .logs
+                .register_secret(&format!("{:032x}", rand::random::<u128>()));
+        }
+        assert_config_values_masked(&state.shared.logs, &candidate);
+    }
+
+    #[test]
+    fn config_store_rejected_candidate_keeps_the_running_secrets_active() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let running = config_with_secrets();
+        let (dir, state) = read_only_state_with(running.clone());
+        let result = state.store().mutate(|config| {
+            *config = config_with_secrets();
+            Ok(())
+        });
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .expect("the directory is writable again");
+        assert!(result.is_err(), "the blocked atomic save fails");
+        for _ in 0..(MAX_REGISTERED_SECRETS * 2) {
+            state
+                .shared
+                .logs
+                .register_secret(&format!("{:032x}", rand::random::<u128>()));
+        }
+        assert_config_values_masked(&state.shared.logs, &running);
+    }
+
+    #[test]
+    fn config_store_published_values_are_registered_for_concurrent_readers() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+        let store = state.store();
+        let (published, ready) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            let store = &store;
+            let logs = &state.shared.logs;
+            let reader = scope.spawn(move || {
+                for _ in 0..16 {
+                    ready.recv().expect("a candidate was published");
+                    assert_config_values_masked(logs, &store.snapshot());
+                }
+            });
+            for _ in 0..16 {
+                store
+                    .mutate(|config| {
+                        *config = config_with_secrets();
+                        Ok(())
+                    })
+                    .expect("candidate saves");
+                published.send(()).expect("reader receives the publication");
+            }
+            reader.join().expect("reader checks all published values");
+        });
+    }
+
+    #[test]
+    fn config_store_publishes_only_after_candidate_secrets_are_registered() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+        let candidate = config_with_secrets();
+        let published_secret = candidate.relay.token.clone();
+        let logs = Arc::clone(&state.shared.logs);
+        let inside = Arc::new(Barrier::new(2));
+        let logged = Arc::new(Barrier::new(2));
+        let store = ConfigStore {
+            after_register: Some(Arc::new({
+                let inside = Arc::clone(&inside);
+                let logged = Arc::clone(&logged);
+                move || {
+                    inside.wait();
+                    logged.wait();
+                }
+            })),
+            ..state.store()
+        };
+        let subscriber = tracing_subscriber::registry().with(BufferLayer {
+            logs: Arc::clone(&logs),
+        });
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let still_unpublished = std::thread::scope(|scope| {
+            let logger = scope.spawn(|| {
+                inside.wait();
+                tracing::dispatcher::with_default(&dispatch, || {
+                    tracing::info!(
+                        target: "state::test",
+                        note = %published_secret,
+                        "candidate in flight"
+                    );
+                });
+                let still_unpublished = state.config.try_read().is_err();
+                logged.wait();
+                still_unpublished
+            });
+            store
+                .mutate(|config| {
+                    *config = candidate.clone();
+                    Ok(())
+                })
+                .expect("candidate saves");
+            logger.join().expect("logger joins")
+        });
+        assert!(
+            still_unpublished,
+            "the publication write lock is held while the in-window log is attempted"
+        );
+        let text = logs.render_text(None);
+        assert!(
+            !text.contains(&published_secret),
+            "a value logged inside the mutation window must already be registered"
+        );
+        assert!(
+            text.contains("note=[redacted]"),
+            "the in-window event is retained and masked"
+        );
+        assert!(
+            state.store().snapshot() == candidate,
+            "publication still completes after the in-window log"
+        );
+    }
+
+    struct LoggingDebug;
+
+    impl fmt::Debug for LoggingDebug {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            tracing::info!(
+                target: "state::test",
+                route = ?Some("direct"),
+                attempts = 2_u64,
+                "ordinary debug while the config lock is held"
+            );
+            formatter.write_str("logged")
+        }
+    }
+
+    #[test]
+    fn config_store_nonsensitive_debug_reentry_while_locked_does_not_deadlock() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+        let logs = Arc::clone(&state.shared.logs);
+        let store = ConfigStore {
+            after_register: Some(Arc::new(move || {
+                let subscriber = tracing_subscriber::registry().with(BufferLayer {
+                    logs: Arc::clone(&logs),
+                });
+                tracing::dispatcher::with_default(&tracing::Dispatch::new(subscriber), || {
+                    assert_eq!(format!("{LoggingDebug:?}"), "logged");
+                });
+            })),
+            ..state.store()
+        };
+        store
+            .mutate(|config| {
+                config.web.username = "reentered".into();
+                Ok(())
+            })
+            .expect("a nonsensitive log while locked does not deadlock");
+        assert_eq!(store.snapshot().web.username, "reentered");
+        let text = state.shared.logs.render_text(None);
+        assert!(text.contains("ordinary debug while the config lock is held"));
+        assert!(text.contains("attempts=2"));
+    }
+
+    #[test]
+    fn config_store_can_persist_without_an_attached_log_buffer() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = test_state(&dir);
+        let store = ConfigStore {
+            logs: None,
+            ..state.store()
+        };
+        store
+            .mutate(|config| {
+                config.web.username = "without-logs".into();
+                Ok(())
+            })
+            .expect("config saves without optional logging");
+        assert_eq!(store.snapshot().web.username, "without-logs");
+        assert_eq!(
+            Config::load(&state.config_path)
+                .expect("saved config")
+                .web
+                .username,
+            "without-logs"
+        );
     }
 
     #[test]
@@ -269,6 +719,36 @@ mod tests {
             state.shared.stats.iter().is_empty(),
             "no endpoints are configured"
         );
+    }
+
+    #[test]
+    fn app_state_construction_and_cloning_share_the_whole_runtime() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut config = test_config();
+        config.web.jwt_secret = Some("ab".repeat(32));
+        let shared = SharedRuntime::from_config(&config);
+        let state =
+            AppState::from_config_with_runtime(config, dir.path().join("config.toml"), &shared)
+                .expect("state with shared runtime");
+        let cloned = state.clone();
+        for runtime in [&state.shared, &cloned.shared] {
+            assert!(Arc::ptr_eq(&shared.health, &runtime.health));
+            assert!(Arc::ptr_eq(&shared.stats, &runtime.stats));
+            assert!(Arc::ptr_eq(&shared.connections, &runtime.connections));
+            assert!(Arc::ptr_eq(&shared.logs, &runtime.logs));
+            assert!(Arc::ptr_eq(&shared.overall, &runtime.overall));
+            assert!(Arc::ptr_eq(&shared.direct, &runtime.direct));
+        }
+        let attempt = cloned.shared.attempt(None, Some("pool_new"));
+        attempt.begin();
+        attempt.failure();
+        attempt.end();
+        assert_eq!(shared.pool_counters("pool_new").snapshot().failures, 1);
+        assert_eq!(
+            state.shared.pool_counters("pool_new").snapshot().failures,
+            1
+        );
+        assert_eq!(shared.overall.snapshot().failures, 1);
     }
 
     #[test]

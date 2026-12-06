@@ -5,11 +5,11 @@ use std::{
     future::Future, io::ErrorKind, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
 };
 
-use proxy_pool_core::{config::Config, pool::Registry};
+use proxy_pool_core::{config::Config, observability::LogBuffer, pool::Registry};
 use proxy_pool_proxy::{
     health::spawn_health_monitor,
     pool::{PoolRuntime, SharedRuntime},
-    server::ProxyServer,
+    server::{Listener, ProxyServer},
 };
 use proxy_pool_server::{AppState, WebServer};
 use tokio::{sync::watch, task::JoinHandle};
@@ -41,7 +41,7 @@ pub struct Serving {
 }
 
 #[tokio::main]
-pub async fn run(args: Args) -> Result<(), Error> {
+pub async fn run(args: Args, logs: Arc<LogBuffer>) -> Result<(), Error> {
     let path = crate::resolve_config_path(args.config)?;
     let mut config = Config::load(&path).map_err(|error| match error {
         proxy_pool_core::error::Error::Io(io) if io.kind() == ErrorKind::NotFound => {
@@ -57,7 +57,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
     }
     config.validate()?;
 
-    let serving = serve_with_path(config, path, args.no_web, async {
+    let serving = serve_with_path(config, path, args.no_web, logs, async {
         if let Err(error) = tokio::signal::ctrl_c().await {
             tracing::error!(%error, "failed to listen for Ctrl-C");
         }
@@ -87,7 +87,7 @@ pub async fn serve(
     } else {
         Config::default_path()?
     };
-    serve_with_path(config, path, no_web, shutdown).await
+    serve_with_path(config, path, no_web, Arc::new(LogBuffer::new()), shutdown).await
 }
 
 /// `serve` with the config file path the web console saves mutations to.
@@ -95,16 +95,30 @@ pub(crate) async fn serve_with_path(
     config: Config,
     config_path: PathBuf,
     no_web: bool,
+    logs: Arc<LogBuffer>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<Serving, Error> {
     // One shared runtime: the proxy's pool routing and the web console read
     // the same health and counters.
-    let shared = SharedRuntime::from_config(&config);
+    let shared = SharedRuntime::with_logs(&config, logs);
     let pools = PoolRuntime::from_config_with_runtime(&config, &shared);
-    let proxy =
-        ProxyServer::bind_with_options(config.proxy.clone(), config.relay.clone(), pools.clone())?;
+    let proxy = ProxyServer::bind_with_shared(
+        config.proxy.clone(),
+        config.relay.clone(),
+        pools.clone(),
+        shared.clone(),
+    )?;
     let proxy_addr = proxy.local_addr();
-    tracing::info!(address = %proxy_addr, "proxy listening (http)");
+    let listeners = [
+        (config.proxy.http, Listener::Http),
+        (config.proxy.https, Listener::Https),
+        (config.proxy.socks5, Listener::Socks5),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, listener)| enabled.then_some(listener.id()))
+    .collect::<Vec<_>>()
+    .join(",");
+    tracing::info!(address = %proxy_addr, "proxy listening ({listeners})");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -206,9 +220,123 @@ async fn stop_monitor(mut monitor: JoinHandle<()>, limit: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    use proxy_pool_core::{
+        config::Config,
+        observability::{LogBuffer, LogLevel},
+    };
 
     use super::{drain_web, stop_monitor};
+
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_with_path_uses_the_cli_buffer_and_registers_before_startup_events() {
+        for no_web in [true, false] {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let path = dir.path().join("config.toml");
+            let mut config = Config::default();
+            config.proxy.bind = ([127, 0, 0, 1], 0).into();
+            config.web.bind = ([127, 0, 0, 1], 0).into();
+            config.relay.token = ["proxy", "listening"].join(" ");
+            let logs = Arc::new(LogBuffer::new());
+            logs.push(LogLevel::Info, "test", "before startup");
+            let subscriber = tracing_subscriber::registry()
+                .with(crate::logging::BufferLayer::new(Arc::clone(&logs)));
+            let subscriber = crate::logging::test_dispatch(subscriber);
+            let captured = Arc::clone(&logs);
+            let persisted = path.clone();
+            let serving =
+                super::serve_with_path(config, path, no_web, Arc::clone(&logs), async move {
+                    let entries = captured.snapshot(None, 10);
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|entry| entry.message.contains("[redacted] (http)")),
+                        "the supplied buffer captures startup after initial registration"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|entry| entry.message == "before startup")
+                    );
+                    if !no_web {
+                        let saved = Config::load(&persisted).expect("generated JWT persists");
+                        let secret = saved.web.jwt_secret.expect("JWT generated during startup");
+                        tracing::info!(note = %secret, "after web startup");
+                        let entries = captured.snapshot(None, 1);
+                        assert!(
+                            entries[0].message.contains("note=[redacted]"),
+                            "AppState registers its generated JWT into the CLI buffer"
+                        );
+                        assert!(
+                            !captured.render_text(None).contains(&secret),
+                            "no retrospective generated-secret leak"
+                        );
+                    }
+                })
+                .with_subscriber(subscriber)
+                .await
+                .expect("servers start and stop locally");
+            assert!(serving.proxy.ip().is_loopback());
+            assert_eq!(serving.web.is_none(), no_web);
+            assert!(
+                !logs
+                    .render_text(None)
+                    .contains(&["proxy", "listening"].join(" ")),
+                "startup values were never stored raw"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_log_names_only_the_enabled_protocols() {
+        for (http, expected) in [
+            (false, "proxy listening (socks5)"),
+            (true, "proxy listening (http,socks5)"),
+        ] {
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let capture = Arc::clone(&bytes);
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || LogWriter(Arc::clone(&capture)))
+                .finish();
+            let subscriber = crate::logging::test_dispatch(subscriber);
+            let mut cfg = proxy_pool_core::config::Config::default();
+            cfg.proxy.bind = ([127, 0, 0, 1], 0).into();
+            cfg.proxy.http = http;
+            cfg.proxy.socks5 = true;
+            super::serve(cfg, true, std::future::ready(()))
+                .with_subscriber(subscriber)
+                .await
+                .unwrap();
+            let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+            assert!(
+                log.contains(expected),
+                "startup lists the enabled protocols"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn drain_web_aborts_a_server_that_does_not_finish() {

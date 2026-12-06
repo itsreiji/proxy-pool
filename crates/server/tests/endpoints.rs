@@ -16,8 +16,8 @@ use axum::{
 };
 use proxy_pool_core::{
     config::{
-        BindingConfig, Capability, Config, EndpointAuth, EndpointConfig, EndpointKind, PoolConfig,
-        PoolMember,
+        BindingConfig, Capability, Config, EndpointAuth, EndpointConfig, EndpointKind,
+        MAX_ENDPOINT_CONCURRENT, PoolConfig, PoolMember,
     },
     health::HealthStatus,
 };
@@ -425,6 +425,53 @@ async fn create_persists_atomically() {
             .endpoints
             .len(),
         1,
+        "disk is unchanged"
+    );
+}
+
+#[tokio::test]
+async fn concurrency_above_the_cap_is_rejected_without_writing() {
+    let config = config_with(vec![endpoint("ep_a", "primary")], vec![], vec![]);
+    let (_dir, client) = Client::new(config);
+    let before = Config::load(&client.state.config_path).expect("the config is valid");
+    let over = MAX_ENDPOINT_CONCURRENT + 1;
+
+    let mut payload = create_payload(
+        "secondary",
+        "https://relay.example",
+        "cloudflare",
+        &["tunnel"],
+        &dummy_token(),
+    );
+    payload["max_concurrent"] = json!(over);
+    let (status, body) = client
+        .call_json("POST", "/api/endpoints", Some(payload))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "bad_request");
+
+    let (status, body) = client
+        .call_json(
+            "PATCH",
+            "/api/endpoints/ep_a",
+            Some(json!({ "max_concurrent": over })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "bad_request");
+    assert!(
+        body.to_string().contains("max_concurrent"),
+        "the field is named: {body}"
+    );
+
+    let memory = client.state.store().snapshot();
+    assert_eq!(
+        memory.endpoints[0].max_concurrent, before.endpoints[0].max_concurrent,
+        "memory is unchanged"
+    );
+    assert_eq!(
+        Config::load(&client.state.config_path).expect("the config is valid"),
+        before,
         "disk is unchanged"
     );
 }

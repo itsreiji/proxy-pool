@@ -7,9 +7,11 @@
 //! never marks a working endpoint dead.
 
 use std::{
+    fmt,
+    io::{self, Write},
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -22,6 +24,8 @@ use proxy_pool_core::{
         BindingConfig, Capability, Config, EndpointAuth, EndpointConfig, EndpointKind, PoolConfig,
         PoolMember, ProxyConfig, RelayConfig,
     },
+    observability::{LogBuffer, LogLevel},
+    stats::TrafficSnapshot,
     strategy::Strategy,
 };
 use proxy_pool_proxy::{pool::PoolRuntime, server::ProxyServer};
@@ -29,6 +33,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -51,6 +56,10 @@ enum Mode {
     Bridge,
     /// Accept the WebSocket, then never answer the tunnel handshake.
     SilentHandshake,
+    /// Return untrusted Worker detail for a rejected tunnel.
+    RejectWithDetail,
+    /// Refuse the tunnel with an unknown, token-shaped Worker code.
+    RejectWithCode,
 }
 
 /// A running fake Worker plus the counters the tests assert on.
@@ -127,6 +136,8 @@ async fn start_worker_expecting(
                 match mode {
                     Mode::Bridge => bridge_handshake(ws).await,
                     Mode::SilentHandshake => drain(ws).await,
+                    Mode::RejectWithDetail => reject_with_detail(ws).await,
+                    Mode::RejectWithCode => reject_with_code(ws).await,
                 }
             });
         }
@@ -197,6 +208,87 @@ async fn bridge_handshake(mut ws: WsStream) {
 
 async fn drain(mut ws: WsStream) {
     while ws.next().await.is_some() {}
+}
+
+async fn reject_with_detail(mut ws: WsStream) {
+    if !matches!(ws.next().await, Some(Ok(Message::Binary(_)))) {
+        return;
+    }
+    let _ = ws
+        .send(Message::text(
+            r#"{"ok":false,"error":"target","detail":"worker-detail-marker"}"#,
+        ))
+        .await;
+}
+
+/// A Worker code shaped like a credential: 32 hex characters.
+const UNKNOWN_CODE: &str = "0123456789abcdef0123456789abcdef";
+
+async fn reject_with_code(mut ws: WsStream) {
+    if !matches!(ws.next().await, Some(Ok(Message::Binary(_)))) {
+        return;
+    }
+    let reply = serde_json::json!({"ok": false, "error": UNKNOWN_CODE});
+    let _ = ws.send(Message::text(reply.to_string())).await;
+}
+
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CaptureWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("capture lock")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Forwards tracing events into the same buffer the application serves from.
+struct BufferLayer {
+    logs: Arc<LogBuffer>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BufferLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut message = String::new();
+        event.record(&mut MessageVisitor(&mut message));
+        let level = match *event.metadata().level() {
+            tracing::Level::TRACE => LogLevel::Trace,
+            tracing::Level::DEBUG => LogLevel::Debug,
+            tracing::Level::INFO => LogLevel::Info,
+            tracing::Level::WARN => LogLevel::Warn,
+            tracing::Level::ERROR => LogLevel::Error,
+        };
+        self.logs.push(level, event.metadata().target(), &message);
+    }
+}
+
+struct MessageVisitor<'a>(&'a mut String);
+
+impl MessageVisitor<'_> {
+    fn append(&mut self, field: &tracing::field::Field, value: &str) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        self.0.push_str(field.name());
+        self.0.push('=');
+        self.0.push_str(value);
+    }
+}
+
+impl tracing::field::Visit for MessageVisitor<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.append(field, value);
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        self.append(field, &format!("{value:?}"));
+    }
 }
 
 async fn bridge(ws: WsStream, tcp: TcpStream) {
@@ -346,6 +438,34 @@ async fn start_proxy_with(cfg: &Config, pools: Option<Arc<PoolRuntime>>) -> Sock
     addr
 }
 
+/// Like `start_proxy_with`, but the returned sender requests a graceful
+/// shutdown and the handle completes once every served connection drains.
+async fn start_proxy_with_stop(
+    cfg: &Config,
+    pools: Option<Arc<PoolRuntime>>,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let proxy_cfg = ProxyConfig {
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ..cfg.proxy.clone()
+    };
+    let server =
+        ProxyServer::bind_with_options(proxy_cfg, cfg.relay.clone(), pools).expect("proxy binds");
+    let addr = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        server
+            .serve(async move {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    (addr, stop, task)
+}
+
 async fn send_connect(proxy: SocketAddr, target: SocketAddr) -> TcpStream {
     let mut client = TcpStream::connect(proxy).await.expect("connect to proxy");
     client
@@ -479,13 +599,68 @@ async fn fails_over_to_the_second_endpoint() {
         vec![pool("pool_a", Strategy::RoundRobin, &["ep_a", "ep_b"])],
         vec![binding(&["pool_a"], false)],
     );
-    let proxy = start_proxy(&cfg).await;
+    let pools = PoolRuntime::from_config(&cfg).expect("configured pools");
+    let proxy = start_proxy_with(&cfg, Some(Arc::clone(&pools))).await;
 
     let (mut tunnel, status) = connect(proxy, echo.addr).await;
     assert_eq!(status, 200, "CONNECT fails over past the refusing endpoint");
     exchange_ping(&mut tunnel).await;
     assert_eq!(a.attempts(), 1, "the refusing endpoint saw one attempt");
     assert_eq!(b.attempts(), 1, "the second endpoint carried the tunnel");
+    let failed = pools.stats("ep_a").expect("failed endpoint stats");
+    let active = pools.stats("ep_b").expect("active endpoint stats");
+    assert_eq!(failed.in_flight(), 0, "failed attempts release in-flight");
+    assert_eq!(active.in_flight(), 1, "the tunnel owns its in-flight count");
+    assert!(active.latency_ms().is_some());
+    let rows = pools.shared.connections.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].listener, "http");
+    assert_eq!(rows[0].state, "active");
+    assert_eq!(rows[0].pool.as_deref(), Some("pool_a"));
+    assert_eq!(rows[0].endpoint.as_deref(), Some("ep_b"));
+    assert_eq!((rows[0].up_bytes, rows[0].down_bytes), (4, 4));
+    let expected = TrafficSnapshot {
+        attempts: 2,
+        successes: 1,
+        failures: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(pools.shared.pool_counters("pool_a").snapshot(), expected);
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(pools.shared.direct.snapshot(), TrafficSnapshot::default());
+    assert_eq!(failed.attempts(), 1, "no duplicate endpoint accounting");
+    assert_eq!(active.attempts(), 1, "no duplicate endpoint accounting");
+    drop(tunnel);
+    wait_until("successful tunnel in-flight release", || {
+        active.in_flight() == 0
+    })
+    .await;
+    let expected = TrafficSnapshot {
+        upload_bytes: 4,
+        download_bytes: 4,
+        ..expected
+    };
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(pools.shared.pool_counters("pool_a").snapshot(), expected);
+    assert_eq!(
+        failed.traffic().snapshot(),
+        TrafficSnapshot {
+            attempts: 1,
+            failures: 1,
+            ..TrafficSnapshot::default()
+        }
+    );
+    assert_eq!(
+        active.traffic().snapshot(),
+        TrafficSnapshot {
+            attempts: 1,
+            successes: 1,
+            upload_bytes: 4,
+            download_bytes: 4,
+            ..TrafficSnapshot::default()
+        }
+    );
+    assert!(pools.shared.connections.snapshot().is_empty());
 }
 
 #[tokio::test]
@@ -501,10 +676,13 @@ async fn all_endpoints_refusing_is_502() {
         vec![pool("pool_a", Strategy::RoundRobin, &["ep_a", "ep_b"])],
         vec![binding(&["pool_a"], false)],
     );
-    let proxy = start_proxy(&cfg).await;
+    let pools = PoolRuntime::from_config(&cfg).expect("configured pools");
+    let proxy = start_proxy_with(&cfg, Some(Arc::clone(&pools))).await;
 
-    let (_tunnel, status) = connect(proxy, echo.addr).await;
+    let mut client = send_connect(proxy, echo.addr).await;
+    let (status, body) = read_response(&mut client).await;
     assert_eq!(status, 502, "no endpoint could carry the tunnel");
+    assert_eq!(body, b"bad gateway\n");
     assert_eq!(
         a.attempts(),
         2,
@@ -515,6 +693,16 @@ async fn all_endpoints_refusing_is_502() {
         2,
         "each endpoint is tried 1 + max_retries times"
     );
+    let expected = TrafficSnapshot {
+        attempts: 4,
+        failures: 4,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(pools.shared.pool_counters("pool_a").snapshot(), expected);
+    for id in ["ep_a", "ep_b"] {
+        assert_eq!(pools.stats(id).expect("stats").in_flight(), 0);
+    }
 }
 
 #[tokio::test]
@@ -528,8 +716,10 @@ async fn no_binding_with_pools_is_502_and_never_direct() {
     );
     let proxy = start_proxy(&cfg).await;
 
-    let (_tunnel, status) = connect(proxy, echo.addr).await;
+    let mut client = send_connect(proxy, echo.addr).await;
+    let (status, body) = read_response(&mut client).await;
     assert_eq!(status, 502, "an unbound client fails closed");
+    assert_eq!(body, b"no usable pool for this client\n");
     assert_eq!(echo.connections(), 0, "no direct connection is made");
     assert_eq!(
         a.attempts(),
@@ -573,8 +763,10 @@ async fn vercel_only_pool_is_rejected() {
     );
     let proxy = start_proxy(&cfg).await;
 
-    let (_tunnel, status) = connect(proxy, echo.addr).await;
+    let mut client = send_connect(proxy, echo.addr).await;
+    let (status, body) = read_response(&mut client).await;
     assert_eq!(status, 502, "a fetch-only pool cannot carry CONNECT");
+    assert_eq!(body, b"no tunnel-capable endpoint in pool\n");
     assert_eq!(a.attempts(), 0, "no connection is attempted");
 }
 
@@ -708,16 +900,166 @@ async fn endpoint_timeout_is_504() {
         vec![pool("pool_a", Strategy::RoundRobin, &["ep_a"])],
         vec![binding(&["pool_a"], false)],
     );
-    let proxy = start_proxy(&cfg).await;
+    let pools = PoolRuntime::from_config(&cfg).expect("configured pools");
+    let proxy = start_proxy_with(&cfg, Some(Arc::clone(&pools))).await;
 
     let started = Instant::now();
-    let (_tunnel, status) = connect(proxy, echo.addr).await;
+    let mut client = send_connect(proxy, echo.addr).await;
+    let (status, body) = read_response(&mut client).await;
     assert_eq!(status, 504, "an unanswered handshake is a gateway timeout");
+    assert_eq!(body, b"gateway timeout\n");
     assert!(
         started.elapsed() < Duration::from_secs(8),
         "the endpoint timeout bounds the attempts, took {:?}",
         started.elapsed()
     );
+    let expected = TrafficSnapshot {
+        attempts: 2,
+        failures: 2,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(pools.shared.pool_counters("pool_a").snapshot(), expected);
+    assert_eq!(pools.stats("ep_a").expect("stats").in_flight(), 0);
+}
+
+#[test]
+fn worker_target_detail_is_absent_from_connect_buffer_and_formatted_events() {
+    use tracing_subscriber::{Layer as _, filter::LevelFilter, layer::SubscriberExt as _};
+
+    const MARKER: &str = "worker-detail-marker";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer_output = Arc::clone(&output);
+
+    runtime.block_on(async {
+        let echo = start_echo().await;
+        let worker = start_worker(Mode::RejectWithDetail, 204).await;
+        let mut endpoint = endpoint("ep_marker", &worker, vec![Capability::Tunnel]);
+        endpoint.max_retries = 0;
+        let cfg = config(
+            vec![endpoint],
+            vec![pool("pool_marker", Strategy::RoundRobin, &["ep_marker"])],
+            vec![binding(&["pool_marker"], false)],
+        );
+        let pools = PoolRuntime::from_config(&cfg).expect("the test pool is valid");
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                BufferLayer {
+                    logs: Arc::clone(&pools.shared.logs),
+                }
+                .with_filter(LevelFilter::DEBUG),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(move || CaptureWriter(Arc::clone(&writer_output)))
+                    .with_filter(LevelFilter::DEBUG),
+            );
+        // Thread-wide for the whole block_on, so tokio-spawned proxy tasks
+        // running on this current-thread runtime observe the same dispatcher.
+        let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+
+        let proxy = start_proxy_with(&cfg, Some(Arc::clone(&pools))).await;
+        let (_stream, status) = connect(proxy, echo.addr).await;
+
+        assert_eq!(status, 502);
+        let buffer = pools.shared.logs.render_text(None);
+        assert!(
+            buffer.contains("CONNECT attempt failed"),
+            "the debug event reaches the buffer: {buffer}"
+        );
+        assert!(
+            buffer.contains("ep_marker"),
+            "the endpoint context reaches the buffer: {buffer}"
+        );
+        assert!(
+            !buffer.contains(MARKER),
+            "the application log buffer omits Worker detail: {buffer}"
+        );
+        let formatted = String::from_utf8(output.lock().expect("capture lock").clone())
+            .expect("formatted logs are UTF-8");
+        assert!(
+            formatted.contains("CONNECT attempt failed"),
+            "the debug event reaches the formatted output: {formatted}"
+        );
+        assert!(
+            !formatted.contains(MARKER),
+            "the formatted event output omits Worker detail: {formatted}"
+        );
+    });
+}
+
+#[test]
+fn worker_unknown_code_is_absent_from_connect_buffer_and_formatted_events() {
+    use tracing_subscriber::{Layer as _, filter::LevelFilter, layer::SubscriberExt as _};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer_output = Arc::clone(&output);
+
+    runtime.block_on(async {
+        let echo = start_echo().await;
+        let worker = start_worker(Mode::RejectWithCode, 204).await;
+        let mut endpoint = endpoint("ep_code", &worker, vec![Capability::Tunnel]);
+        endpoint.max_retries = 0;
+        let cfg = config(
+            vec![endpoint],
+            vec![pool("pool_code", Strategy::RoundRobin, &["ep_code"])],
+            vec![binding(&["pool_code"], false)],
+        );
+        let pools = PoolRuntime::from_config(&cfg).expect("the test pool is valid");
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                BufferLayer {
+                    logs: Arc::clone(&pools.shared.logs),
+                }
+                .with_filter(LevelFilter::DEBUG),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(move || CaptureWriter(Arc::clone(&writer_output)))
+                    .with_filter(LevelFilter::DEBUG),
+            );
+        let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+
+        let proxy = start_proxy_with(&cfg, Some(Arc::clone(&pools))).await;
+        let (_stream, status) = connect(proxy, echo.addr).await;
+
+        assert_eq!(status, 502);
+        let buffer = pools.shared.logs.render_text(None);
+        assert!(
+            buffer.contains("CONNECT attempt failed"),
+            "the debug event reaches the buffer: {buffer}"
+        );
+        assert!(
+            buffer.contains("worker refused the tunnel"),
+            "the generic category reaches the buffer: {buffer}"
+        );
+        assert!(
+            !buffer.contains(UNKNOWN_CODE),
+            "the application log buffer omits the Worker code: {buffer}"
+        );
+        let formatted = String::from_utf8(output.lock().expect("capture lock").clone())
+            .expect("formatted logs are UTF-8");
+        assert!(
+            formatted.contains("CONNECT attempt failed"),
+            "the debug event reaches the formatted output: {formatted}"
+        );
+        assert!(
+            !formatted.contains(UNKNOWN_CODE),
+            "the formatted event output omits the Worker code: {formatted}"
+        );
+    });
 }
 
 #[tokio::test]
@@ -895,6 +1237,182 @@ async fn sticky_keeps_the_target_on_one_endpoint() {
     assert!(
         used.contains(&0),
         "the same target stayed on one endpoint: {used:?}"
+    );
+}
+
+/// Waits without a sleep: the condition is an observable state, and yielding
+/// lets the proxy, worker and tunnel tasks make progress.
+async fn wait_until_yielded(what: &str, mut ready: impl FnMut() -> bool) {
+    timeout(WAIT, async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+#[tokio::test]
+async fn connect_upgrade_failure_ends_the_attempt_and_releases_the_endpoint() {
+    let echo = start_echo().await;
+    let worker = start_worker(Mode::Bridge, 204).await;
+    let mut endpoint = endpoint("ep_a", &worker, vec![Capability::Tunnel]);
+    endpoint.max_concurrent = 1;
+    let cfg = config(
+        vec![endpoint],
+        vec![pool("pool_a", Strategy::RoundRobin, &["ep_a"])],
+        vec![binding(&["pool_a"], false)],
+    );
+    let pools = PoolRuntime::from_config(&cfg).expect("configured pools");
+    let proxy = start_proxy_with(&cfg, Some(Arc::clone(&pools))).await;
+    let stats = pools.stats("ep_a").expect("endpoint stats");
+
+    let mut client = TcpStream::connect(proxy).await.expect("connect to proxy");
+    // CONNECT is always upgrade-eligible in hyper, but an HTTP/1.0 request
+    // carrying an Upgrade header is parsed without an upgrade extension, so
+    // `on_upgrade` resolves to an error after the upstream has opened.
+    client
+        .write_all(
+            format!(
+                "CONNECT {} HTTP/1.0\r\nHost: {}\r\nUpgrade: websocket\r\n\r\n",
+                echo.addr, echo.addr
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send CONNECT");
+
+    wait_until_yielded("the CONNECT to open its upstream", || worker.tunnels() == 1).await;
+    wait_until_yielded("the failed upgrade to release everything", || {
+        stats.in_flight() == 0
+            && pools.available_permits("ep_a") == Some(1)
+            && pools.shared.connections.snapshot().is_empty()
+    })
+    .await;
+
+    assert_eq!(
+        worker.tunnels(),
+        1,
+        "the upstream opened before the upgrade failed"
+    );
+    let expected = TrafficSnapshot {
+        attempts: 1,
+        successes: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(stats.traffic().snapshot(), expected);
+    assert_eq!(pools.shared.pool_counters("pool_a").snapshot(), expected);
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(pools.shared.direct.snapshot(), TrafficSnapshot::default());
+
+    assert_eq!(read_status(&mut client).await, 200);
+    let mut byte = [0];
+    let closed = timeout(WAIT, client.read(&mut byte))
+        .await
+        .expect("the client connection closes after the failed upgrade");
+    assert!(
+        matches!(closed, Ok(0)) || closed.is_err(),
+        "expected a close, got {closed:?}"
+    );
+}
+
+#[tokio::test]
+async fn connect_handoff_observes_latched_shutdown_and_releases_everything() {
+    let echo = start_echo().await;
+    let worker = start_worker(Mode::Bridge, 204).await;
+    let mut endpoint = endpoint("ep_a", &worker, vec![Capability::Tunnel]);
+    endpoint.max_concurrent = 1;
+    let cfg = config(
+        vec![endpoint],
+        vec![pool("pool_a", Strategy::RoundRobin, &["ep_a"])],
+        vec![binding(&["pool_a"], false)],
+    );
+    let pools = PoolRuntime::from_config(&cfg).expect("configured pools");
+    let (proxy, stop, serve) = start_proxy_with_stop(&cfg, Some(Arc::clone(&pools))).await;
+    let stats = pools.stats("ep_a").expect("endpoint stats");
+
+    // The holder owns the endpoint's only permit, so the CONNECT below stays
+    // parked inside `open_through_pool`, before the handoff can be spawned.
+    let (mut holder, status) = connect(proxy, echo.addr).await;
+    assert_eq!(status, 200);
+    exchange_ping(&mut holder).await;
+    assert_eq!(stats.in_flight(), 1);
+    assert_eq!(pools.available_permits("ep_a"), Some(0));
+
+    let mut client = TcpStream::connect(proxy).await.expect("connect to proxy");
+    client
+        .write_all(
+            format!(
+                "CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                echo.addr, echo.addr
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send CONNECT");
+    wait_until_yielded("the CONNECT to wait for the endpoint permit", || {
+        pools.shared.connections.snapshot().len() == 2
+    })
+    .await;
+    let waiting = pools
+        .shared
+        .connections
+        .snapshot()
+        .into_iter()
+        .find(|row| row.state == "connecting")
+        .expect("the waiting CONNECT is registered");
+    assert_eq!(waiting.target, echo.addr.to_string());
+
+    // The holder's copy selects on the same watch: its client only sees EOF
+    // after shutdown has been latched, which is the receipt that the waiting
+    // CONNECT's handoff will observe an already-latched watch.
+    stop.send(()).expect("serve shutdown receiver");
+    let mut byte = [0u8; 1];
+    let closed = timeout(WAIT, holder.read(&mut byte))
+        .await
+        .expect("the holder closes on shutdown")
+        .expect("holder read");
+    assert_eq!(closed, 0, "holder EOF");
+
+    // The released permit lets the waiting CONNECT open its upstream and
+    // spawn the handoff, which must take the pre-upgrade early return.
+    wait_until_yielded("the latched handoff to release everything", || {
+        stats.in_flight() == 0
+            && pools.available_permits("ep_a") == Some(1)
+            && pools.shared.connections.snapshot().is_empty()
+    })
+    .await;
+    timeout(WAIT, serve)
+        .await
+        .expect("serve drains after shutdown")
+        .expect("serve task")
+        .expect("serve result");
+
+    assert_eq!(
+        worker.tunnels(),
+        2,
+        "the upstream opened before the handoff"
+    );
+    let expected = TrafficSnapshot {
+        attempts: 2,
+        successes: 2,
+        upload_bytes: 4,
+        download_bytes: 4,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(stats.traffic().snapshot(), expected);
+    assert_eq!(pools.shared.pool_counters("pool_a").snapshot(), expected);
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+
+    // The 200 was written and the upgraded client was dropped by the handoff.
+    assert_eq!(read_status(&mut client).await, 200);
+    let mut byte = [0u8; 1];
+    let closed = timeout(WAIT, client.read(&mut byte))
+        .await
+        .expect("the client connection closes after the handoff returns");
+    assert!(
+        matches!(closed, Ok(0)) || closed.is_err(),
+        "expected a close, got {closed:?}"
     );
 }
 

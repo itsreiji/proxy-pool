@@ -37,6 +37,11 @@ pub enum Behavior {
     RejectVersion { detail: Option<String> },
     /// Reply `{ok:false,error:"target"}`.
     RejectTarget,
+    /// Reply `{ok:false,error:<code>}` with an arbitrary code.
+    RejectCode(String),
+    /// Reply with a handshake payload whose `ok` field is the given string,
+    /// so serde's error echoes it.
+    MalformedReply(String),
     /// Complete the upgrade and the handshake read, but never reply.
     Silent,
 }
@@ -206,6 +211,18 @@ pub async fn start_worker(cfg: WorkerConfig) -> FakeWorker {
                     .await
                     .is_ok()
                 {
+                    drain(ws).await;
+                }
+            }
+            Behavior::RejectCode(code) => {
+                let reply = serde_json::json!({"ok": false, "error": code});
+                if ws.send(Message::text(reply.to_string())).await.is_ok() {
+                    drain(ws).await;
+                }
+            }
+            Behavior::MalformedReply(value) => {
+                let reply = serde_json::json!({ "ok": value });
+                if ws.send(Message::text(reply.to_string())).await.is_ok() {
                     drain(ws).await;
                 }
             }

@@ -1,8 +1,7 @@
 //! The bindings API.
 //!
-//! M5 has only the HTTP listener, so a binding client is `*` (every client) or
-//! `http`; anything else is rejected until the HTTPS and SOCKS5 listeners
-//! exist. A replace keeps the request's pool order.
+//! A binding client is `*` (every listener), `http`, `https` or `socks5`.
+//! A replace keeps the request's pool order.
 
 use axum::{
     Json, Router,
@@ -17,8 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{ApiError, AppState, extract::ApiJson};
 
-/// The binding clients M5 accepts.
-pub const ACCEPTED_CLIENTS: [&str; 2] = ["*", "http"];
+pub const ACCEPTED_CLIENTS: [&str; 4] = ["*", "http", "https", "socks5"];
 
 /// The binding routes, mounted behind the session guard by [`crate::app`].
 pub fn router() -> Router<AppState> {
@@ -46,7 +44,7 @@ pub(crate) fn accept_client(client: &str) -> Result<(), ApiError> {
         Ok(())
     } else {
         Err(ApiError::bad_request(
-            "client must be '*' or 'http' (the only listeners in this version)",
+            "client must be '*', 'http', 'https' or 'socks5'",
         ))
     }
 }

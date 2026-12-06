@@ -141,8 +141,9 @@ async fn basic_auth_is_sent_when_configured() {
 
 #[tokio::test]
 async fn version_mismatch_is_clear() {
+    let detail = "client 2, worker 1".to_string();
     let worker = worker_with(Behavior::RejectVersion {
-        detail: Some("client 2, worker 1".to_string()),
+        detail: Some(detail.clone()),
     })
     .await;
     let cfg = endpoint(worker.addr, common::TOKEN, 2000);
@@ -153,12 +154,12 @@ async fn version_mismatch_is_clear() {
     match &err {
         Error::VersionMismatch { client, worker } => {
             assert_eq!(*client, 1);
-            assert_eq!(worker, "client 2, worker 1");
+            assert_eq!(worker, &detail);
             let message = err.to_string();
             assert!(message.contains('1'), "message names the client version");
             assert!(
-                message.contains("worker 1"),
-                "message names the worker version"
+                !message.contains(&detail),
+                "worker-supplied detail stays out of the message"
             );
         }
         other => panic!("expected VersionMismatch, got {other:?}"),
@@ -174,6 +175,48 @@ async fn target_rejected_is_reported() {
         Err(err) => err,
     };
     assert!(matches!(err, Error::TargetRejected(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_worker_code_is_not_echoed() {
+    const CODE: &str = "0123456789abcdef0123456789abcdef";
+    let worker = worker_with(Behavior::RejectCode(CODE.to_string())).await;
+    let cfg = endpoint(worker.addr, common::TOKEN, 2000);
+    let err = match WsTunnel::open(&cfg, "echo.test", 80).await {
+        Ok(_) => panic!("expected the worker to refuse the tunnel"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::Handshake(_)), "got {err:?}");
+    let message = err.to_string();
+    assert!(
+        message.contains("worker refused the tunnel"),
+        "the generic category remains: {message}"
+    );
+    assert!(
+        !message.contains(CODE),
+        "the worker-supplied code stays out of the message: {message}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_reply_does_not_echo_worker_text() {
+    const MARKER: &str = "worker-malformed-marker";
+    let worker = worker_with(Behavior::MalformedReply(MARKER.to_string())).await;
+    let cfg = endpoint(worker.addr, common::TOKEN, 2000);
+    let err = match WsTunnel::open(&cfg, "echo.test", 80).await {
+        Ok(_) => panic!("expected a malformed handshake reply"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::Handshake(_)), "got {err:?}");
+    let message = err.to_string();
+    assert!(
+        message.contains("invalid handshake reply"),
+        "the generic category remains: {message}"
+    );
+    assert!(
+        !message.contains(MARKER),
+        "worker-supplied text stays out of the message: {message}"
+    );
 }
 
 #[tokio::test]

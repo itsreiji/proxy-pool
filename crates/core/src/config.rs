@@ -12,6 +12,20 @@ use crate::{error::Error, strategy::Strategy};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Admission cap upper bound: the proxy builds a semaphore from this value.
+pub const MAX_CONNECTIONS: usize = 1_000_000;
+
+/// Per-endpoint concurrency upper bound.
+///
+/// The proxy builds one semaphore per endpoint from this value, so the limit
+/// stays well below `tokio::sync::Semaphore::MAX_PERMITS`. The console's
+/// endpoint form mirrors it.
+pub const MAX_ENDPOINT_CONCURRENT: usize = 65_535;
+
+/// Accepted web session lifetime range, in minutes (one minute to one week).
+pub const MIN_JWT_TTL_MINUTES: u64 = 1;
+pub const MAX_JWT_TTL_MINUTES: u64 = 10_080;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -263,6 +277,22 @@ impl Default for EndpointAuth {
     }
 }
 
+/// Tunnel settings for an endpoint, independent of routing eligibility.
+pub fn relay_for_endpoint(endpoint: &EndpointConfig) -> RelayConfig {
+    let (token, username, password) = match &endpoint.auth {
+        EndpointAuth::Token { token } => (token.clone(), String::new(), String::new()),
+        EndpointAuth::Basic { user, pass } => (String::new(), user.clone(), pass.clone()),
+    };
+    RelayConfig {
+        enabled: true,
+        url: endpoint.endpoint.clone(),
+        token,
+        username,
+        password,
+        timeout_ms: endpoint.timeout_ms,
+    }
+}
+
 /// A named group of endpoints selected by one [`Strategy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -426,10 +456,15 @@ impl Config {
                 "connect_timeout_ms must be at least 1000".into(),
             ));
         }
-        if self.proxy.max_connections == 0 {
-            return Err(Error::Invalid(
-                "max_connections must be greater than 0".into(),
-            ));
+        if self.proxy.max_connections == 0 || self.proxy.max_connections > MAX_CONNECTIONS {
+            return Err(Error::Invalid(format!(
+                "max_connections must be between 1 and {MAX_CONNECTIONS}"
+            )));
+        }
+        if self.web.jwt_ttl_minutes == 0 || self.web.jwt_ttl_minutes > MAX_JWT_TTL_MINUTES {
+            return Err(Error::Invalid(format!(
+                "jwt_ttl_minutes must be between 1 and {MAX_JWT_TTL_MINUTES}"
+            )));
         }
         self.relay.validate()?;
         self.validate_pools()?;
@@ -520,9 +555,9 @@ impl Config {
                     "{label}: timeout_ms must be at least 1000"
                 )));
             }
-            if endpoint.max_concurrent == 0 {
+            if endpoint.max_concurrent == 0 || endpoint.max_concurrent > MAX_ENDPOINT_CONCURRENT {
                 return Err(Error::Invalid(format!(
-                    "{label}: max_concurrent must be greater than 0"
+                    "{label}: max_concurrent must be between 1 and {MAX_ENDPOINT_CONCURRENT}"
                 )));
             }
             if endpoint.health_interval_s == 0 {
@@ -756,6 +791,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_for_endpoint_preserves_tunnel_settings_for_both_auth_forms() {
+        for auth in [
+            EndpointAuth::Token {
+                token: ["fixture", "token"].join("-"),
+            },
+            EndpointAuth::Basic {
+                user: "fixture".into(),
+                pass: ["fixture", "pass"].join("-"),
+            },
+        ] {
+            let endpoint = EndpointConfig {
+                endpoint: "https://relay.example/custom/tunnel".into(),
+                enabled: false,
+                auth,
+                timeout_ms: 1234,
+                ..EndpointConfig::default()
+            };
+            let relay = relay_for_endpoint(&endpoint);
+            assert!(
+                relay.enabled,
+                "manual testing does not change relay semantics"
+            );
+            assert_eq!(relay.url, "https://relay.example/custom/tunnel");
+            assert_eq!(relay.timeout_ms, 1234);
+            match &endpoint.auth {
+                EndpointAuth::Token { token } => {
+                    assert!(relay.token == *token);
+                    assert!(relay.username.is_empty() && relay.password.is_empty());
+                }
+                EndpointAuth::Basic { user, pass } => {
+                    assert!(relay.token.is_empty());
+                    assert!(relay.username == *user && relay.password == *pass);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn default_config_is_valid() {
         assert!(Config::default().validate().is_ok());
     }
@@ -785,6 +858,40 @@ mod tests {
         cfg.proxy.http = false;
         cfg.proxy.socks5 = false;
         assert!(matches!(cfg.validate(), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn runtime_limits_accept_boundaries_and_reject_values_outside_them() {
+        let mut cfg = Config::default();
+        cfg.proxy.max_connections = 1_000_000;
+        cfg.web.jwt_ttl_minutes = 1;
+        assert!(cfg.validate().is_ok(), "the minimum and maximum are valid");
+
+        cfg.proxy.max_connections = 1_000_001;
+        assert_invalid(&cfg);
+
+        cfg.proxy.max_connections = 1_000_000;
+        cfg.web.jwt_ttl_minutes = 0;
+        assert_invalid(&cfg);
+
+        cfg.web.jwt_ttl_minutes = 10_080;
+        assert!(cfg.validate().is_ok(), "one week is a valid session TTL");
+        cfg.web.jwt_ttl_minutes = 10_081;
+        assert_invalid(&cfg);
+    }
+
+    #[test]
+    fn runtime_limits_are_enforced_when_loading_toml() {
+        let dir = tempfile::tempdir().expect("a temp directory");
+        let path = dir.path().join("config.toml");
+        for (max_connections, jwt_ttl_minutes) in [(1_000_001, 720), (512, 0), (512, 10_081)] {
+            let mut cfg = Config::default();
+            cfg.proxy.max_connections = max_connections;
+            cfg.web.jwt_ttl_minutes = jwt_ttl_minutes;
+            fs::write(&path, toml::to_string(&cfg).expect("config serializes"))
+                .expect("invalid test config writes");
+            assert!(Config::load(&path).is_err(), "unsafe config is rejected");
+        }
     }
 
     #[test]
@@ -1337,6 +1444,24 @@ auth = {{ type = "token", token = {secret} }}
     fn endpoint_max_concurrent_must_be_positive() {
         let mut cfg = pool_config();
         cfg.endpoints[0].max_concurrent = 0;
+        assert_invalid(&cfg);
+    }
+
+    #[test]
+    fn endpoint_max_concurrent_is_capped() {
+        let mut cfg = pool_config();
+        cfg.endpoints[0].max_concurrent = MAX_ENDPOINT_CONCURRENT;
+        assert!(
+            cfg.validate().is_ok(),
+            "the last accepted value is valid at the boundary"
+        );
+        cfg.endpoints[0].max_concurrent = MAX_ENDPOINT_CONCURRENT + 1;
+        let message = assert_invalid(&cfg);
+        assert!(
+            message.contains(&MAX_ENDPOINT_CONCURRENT.to_string()),
+            "the limit is named: {message}"
+        );
+        cfg.endpoints[0].max_concurrent = usize::MAX;
         assert_invalid(&cfg);
     }
 

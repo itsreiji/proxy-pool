@@ -4,15 +4,62 @@
 //! handling stay consistent. Request bodies are never logged: a failed call
 //! reports the method, path and status only.
 
-use std::fmt;
+use std::{fmt, future::Future};
 
 use gloo_net::http::{Request, RequestBuilder};
-use proxy_pool_core::api::{ApiError as ApiErrorBody, LoginRequest, SessionInfo};
+use proxy_pool_core::api::{
+    ApiError as ApiErrorBody, ConnectionSummary, LogEntrySummary, LoginRequest, Overview,
+    ProxySettingsUpdate, RouteTestReport, RouteTestRequest, SessionInfo, SettingsSummary,
+    WebSettingsUpdate,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use web_sys::RequestCredentials;
 
 /// The path prefix every API call shares.
 const API_PREFIX: &str = "/api";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogFilter {
+    #[default]
+    All,
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub fn level_query(filter: LogFilter) -> Option<&'static str> {
+    match filter {
+        LogFilter::All => None,
+        LogFilter::Trace => Some("trace"),
+        LogFilter::Debug => Some("debug"),
+        LogFilter::Info => Some("info"),
+        LogFilter::Warn => Some("warn"),
+        LogFilter::Error => Some("error"),
+    }
+}
+
+fn logs_path(filter: LogFilter, download: bool) -> String {
+    let path = if download { "/logs/download" } else { "/logs" };
+    match level_query(filter) {
+        Some(level) => format!("{path}?level={level}"),
+        None => path.into(),
+    }
+}
+
+fn route_test_path(id: &str) -> String {
+    let id: String = id
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    format!("/endpoints/{id}/route-test")
+}
 
 /// The HTTP verbs the console uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +167,9 @@ impl ApiError {
     /// The raw body is never echoed: it may carry a credential. A body that
     /// is not the envelope gets a generic message with the status.
     pub fn from_response(context: RequestContext, status: u16, body: &str) -> Self {
+        if is_settings(&context) {
+            return Self::settings_failure(context, Some(status));
+        }
         match serde_json::from_str::<ApiErrorBody>(body) {
             Ok(envelope) => Self {
                 context,
@@ -138,6 +188,9 @@ impl ApiError {
 
     /// A request that could not be sent or read.
     pub fn network(context: RequestContext, detail: &str) -> Self {
+        if is_settings(&context) {
+            return Self::settings_failure(context, None);
+        }
         Self {
             context,
             status: None,
@@ -155,6 +208,20 @@ impl ApiError {
             message: "The server answered with a response the console could not read.".into(),
         }
     }
+
+    fn settings_failure(context: RequestContext, status: Option<u16>) -> Self {
+        Self {
+            context, status, code: "settings_request_failed".into(),
+            message: "Could not complete the settings request. Check the fields and your session, then retry. If it still fails, check the server and config file permissions.".into(),
+        }
+    }
+}
+
+fn is_settings(context: &RequestContext) -> bool {
+    matches!(
+        context.path.as_str(),
+        "/api/settings" | "/api/settings/proxy" | "/api/settings/web"
+    )
 }
 
 impl fmt::Display for ApiError {
@@ -199,6 +266,67 @@ impl ApiClient {
     /// `GET /api/session`: the current user and expiry.
     pub async fn session(&self) -> Result<SessionInfo, ApiError> {
         self.get("/session").await
+    }
+
+    pub async fn overview(&self) -> Result<Overview, ApiError> {
+        self.get("/overview").await
+    }
+
+    pub async fn connections(&self) -> Result<Vec<ConnectionSummary>, ApiError> {
+        self.get("/connections").await
+    }
+
+    pub fn update_proxy(
+        &self,
+        update: ProxySettingsUpdate,
+    ) -> impl Future<Output = Result<SettingsSummary, ApiError>> + use<> {
+        self.update_settings("/settings/proxy", update)
+    }
+
+    pub fn update_web(
+        &self,
+        update: WebSettingsUpdate,
+    ) -> impl Future<Output = Result<SettingsSummary, ApiError>> + use<> {
+        self.update_settings("/settings/web", update)
+    }
+
+    fn update_settings<B: Serialize>(
+        &self,
+        path: &str,
+        update: B,
+    ) -> impl Future<Output = Result<SettingsSummary, ApiError>> + use<B> {
+        let context = RequestContext::api(HttpMethod::Patch, path);
+        let request = RequestBody::json(&update)
+            .map_err(|_| ApiError::invalid_body(context.clone()))
+            .and_then(|body| {
+                Request::patch(&self.url(path))
+                    .credentials(RequestCredentials::Include)
+                    .header("Content-Type", "application/json")
+                    .body(body.as_str())
+                    .map_err(|_| ApiError::invalid_body(context.clone()))
+            });
+        // Only the browser request, not a plaintext DTO or JSON copy, crosses the await.
+        drop(update);
+        async move {
+            let (status, text) = Self::read_response(context.clone(), request?).await?;
+            serde_json::from_str(&text).map_err(|_| ApiError::invalid_response(context, status))
+        }
+    }
+
+    pub async fn logs(&self, filter: LogFilter) -> Result<Vec<LogEntrySummary>, ApiError> {
+        self.get(&logs_path(filter, false)).await
+    }
+
+    pub fn logs_download_url(&self, filter: LogFilter) -> String {
+        self.url(&logs_path(filter, true))
+    }
+
+    pub async fn route_test(
+        &self,
+        id: &str,
+        target: &RouteTestRequest,
+    ) -> Result<RouteTestReport, ApiError> {
+        self.post(&route_test_path(id), target).await
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
@@ -321,6 +449,13 @@ impl ApiClient {
                 .build()
                 .map_err(|_| ApiError::invalid_body(context.clone()))?,
         };
+        Self::read_response(context, request).await
+    }
+
+    async fn read_response(
+        context: RequestContext,
+        request: Request,
+    ) -> Result<(u16, String), ApiError> {
         let response = request
             .send()
             .await
@@ -369,6 +504,60 @@ mod tests {
     use proxy_pool_core::api::LoginRequest;
 
     use super::*;
+
+    #[test]
+    fn settings_errors_discard_reflected_credentials_and_codes() {
+        let secret = "dummy-settings-reflected-input";
+        for path in ["/settings", "/settings/proxy", "/settings/web"] {
+            let context = RequestContext::api(HttpMethod::Patch, path);
+            let body = serde_json::json!({"error":secret,"message":secret}).to_string();
+            for error in [
+                ApiError::from_response(context.clone(), 400, &body),
+                ApiError::network(context.clone(), secret),
+            ] {
+                assert!(!error.to_string().contains(secret));
+                assert!(!format!("{error:?}").contains(secret));
+                assert_eq!(error.context, context);
+            }
+        }
+    }
+
+    #[test]
+    fn the_level_filter_is_a_floor() {
+        assert_eq!(level_query(LogFilter::All), None);
+        for (filter, level) in [
+            (LogFilter::Trace, "trace"),
+            (LogFilter::Debug, "debug"),
+            (LogFilter::Info, "info"),
+            (LogFilter::Warn, "warn"),
+            (LogFilter::Error, "error"),
+        ] {
+            assert_eq!(level_query(filter), Some(level));
+            assert_eq!(logs_path(filter, false), format!("/logs?level={level}"));
+            assert_eq!(
+                logs_path(filter, true),
+                format!("/logs/download?level={level}")
+            );
+        }
+        assert_eq!(logs_path(LogFilter::All, false), "/logs");
+        assert_eq!(
+            ApiClient::default().logs_download_url(LogFilter::All),
+            "/api/logs/download"
+        );
+        assert_eq!(
+            ApiClient::default().logs_download_url(LogFilter::Warn),
+            "/api/logs/download?level=warn"
+        );
+    }
+
+    #[test]
+    fn route_test_paths_cannot_inject_a_query_or_another_route() {
+        assert_eq!(route_test_path("ep_one"), "/endpoints/ep_one/route-test");
+        assert_eq!(
+            route_test_path("ep_a/b?x#%"),
+            "/endpoints/ep_a%2Fb%3Fx%23%25/route-test"
+        );
+    }
 
     #[test]
     fn api_client_parses_the_error_envelope() {

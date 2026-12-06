@@ -114,6 +114,20 @@ a {
     color: var(--accent);
 }
 
+a[href],
+button,
+summary,
+select,
+label[for],
+input[type="checkbox"],
+input[type="radio"] {
+    cursor: pointer;
+}
+
+:disabled {
+    cursor: not-allowed;
+}
+
 :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
@@ -201,6 +215,7 @@ a {
 .content {
     width: 100%;
     max-width: 1200px;
+    min-width: 0;
     margin: 0 auto;
     padding: 20px;
 }
@@ -214,6 +229,7 @@ a {
 
 .page {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
 }
 
@@ -309,8 +325,14 @@ select.input {
 }
 
 .button:disabled {
+    border-style: dashed;
+    background: var(--pill);
     color: var(--muted-text);
     cursor: not-allowed;
+}
+
+.button:active:not(:disabled) {
+    box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .button--primary {
@@ -531,7 +553,51 @@ select.input {
 }
 
 .table-wrap {
+    max-width: 100%;
     overflow-x: auto;
+}
+
+.observability {
+    min-width: 0;
+    overflow: visible;
+}
+
+.observability .section__meta {
+    overflow-wrap: anywhere;
+}
+
+.observability .table-wrap {
+    border-radius: 0 0 var(--radius-card) var(--radius-card);
+}
+
+.observability__note {
+    padding: 10px 14px;
+    color: var(--muted-text);
+    font-size: 11px;
+}
+
+.observation-table tbody th {
+    color: var(--fg);
+    font-size: inherit;
+    font-weight: inherit;
+    letter-spacing: normal;
+    vertical-align: top;
+    white-space: normal;
+}
+
+.observation-table .observation-table__identity {
+    min-width: 10rem;
+    max-width: 24rem;
+    overflow-wrap: anywhere;
+}
+
+.observation-table .numeric {
+    text-align: right;
+    white-space: nowrap;
+}
+
+.traffic-row--overall {
+    font-weight: 600;
 }
 
 .table {
@@ -960,6 +1026,10 @@ select.input {
     color: var(--fg);
 }
 
+.tab:active {
+    box-shadow: inset 0 0 0 1px currentColor;
+}
+
 .tab--active {
     border-color: var(--line);
     background: var(--card);
@@ -975,7 +1045,7 @@ select.input {
 
 .kv-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
     gap: 12px;
     margin: 0;
     padding: 14px;
@@ -999,6 +1069,66 @@ select.input {
     overflow-wrap: anywhere;
 }
 
+.endpoint-logs,
+.route-test {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.route-test {
+    display: grid;
+    gap: 12px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+}
+
+.route-test__form,
+.logs-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 12px;
+}
+
+.route-test__form .field {
+    flex: 1 1 260px;
+    min-width: 0;
+}
+
+.route-test__form button {
+    align-self: center;
+}
+
+.logs-controls .field {
+    flex: 0 1 220px;
+    min-width: 0;
+}
+
+.logs-table {
+    min-width: 640px;
+    table-layout: fixed;
+}
+
+.logs-table th:first-child {
+    width: 60px;
+}
+
+.logs-table th:nth-child(2) {
+    width: 190px;
+}
+
+.logs-table th:nth-child(3) {
+    width: 25%;
+}
+
+.logs-table td {
+    overflow-wrap: anywhere;
+}
+
+.logs-table__message {
+    white-space: pre-wrap;
+}
+
 /* A persistent statement that a saved change is not live yet. */
 
 .note {
@@ -1006,6 +1136,94 @@ select.input {
     border: 1px solid var(--amber);
     border-radius: var(--radius-card);
     background: var(--card);
+}
+
+.listener-settings {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.listener-form {
+    display: grid;
+    gap: 12px;
+    padding: 14px;
+}
+
+.listener-fields {
+    display: grid;
+    min-width: 0;
+    gap: 12px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.listener-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+    align-items: start;
+    gap: 12px;
+}
+
+.listener-grid > *,
+.listener-fields .field {
+    min-width: 0;
+}
+
+.listener-path {
+    display: grid;
+    gap: 4px;
+}
+
+.listener-settings .check {
+    min-width: 44px;
+    padding: 4px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-control);
+}
+
+.listener-settings .check:hover {
+    background: var(--pill);
+    border-color: var(--control-line);
+}
+
+.listener-settings .check:active {
+    box-shadow: inset 0 0 0 1px var(--control-line);
+}
+
+.listener-fields:disabled .check {
+    cursor: not-allowed;
+    border-style: dashed;
+    background: var(--pill);
+    color: var(--muted-text);
+}
+
+.listener-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+}
+
+.save-feedback {
+    padding: 8px;
+    border: 1px solid var(--control-line);
+    border-radius: var(--radius-control);
+}
+
+.save-feedback:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
 }
 
 /* Settings: export and import blocks. */

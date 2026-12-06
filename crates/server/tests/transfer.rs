@@ -222,7 +222,7 @@ async fn import_applies_the_binding_client_allowlist() {
     let imported = Config {
         endpoints: vec![endpoint("ep_b", "secondary")],
         pools: vec![pool("pool_b", "imported", "ep_b")],
-        bindings: vec![binding("socks5", "pool_b")],
+        bindings: vec![binding("ftp", "pool_b")],
         ..Config::default()
     };
     let body = toml::to_string_pretty(&imported).expect("the import body serializes");
@@ -233,11 +233,13 @@ async fn import_applies_the_binding_client_allowlist() {
     let body: Value = serde_json::from_str(&text).expect("the envelope is JSON");
     let message = body["message"].as_str().expect("a message");
     assert!(
-        message.contains("'*'") && message.contains("'http'"),
+        ["'*'", "'http'", "'https'", "'socks5'"]
+            .iter()
+            .all(|client| message.contains(client)),
         "the message names the accepted set: {message}"
     );
     assert!(
-        !message.contains("socks5"),
+        !message.contains("ftp"),
         "the refused client is not echoed: {message}"
     );
     assert_eq!(
@@ -245,6 +247,22 @@ async fn import_applies_the_binding_client_allowlist() {
         before,
         "a refused import changes nothing"
     );
+
+    let mut imported = imported;
+    imported.bindings = ["*", "http", "https", "socks5"]
+        .into_iter()
+        .map(|client| binding(client, "pool_b"))
+        .collect();
+    let body = toml::to_string_pretty(&imported).expect("valid import");
+    let (status, _) = client.call_text("POST", "/api/import", &body).await;
+    assert_eq!(status, StatusCode::OK);
+    let saved = Config::load(&client.state.config_path).expect("valid saved config");
+    let clients: Vec<_> = saved
+        .bindings
+        .iter()
+        .map(|binding| binding.client.as_str())
+        .collect();
+    assert_eq!(clients, ["*", "http", "https", "socks5"]);
 }
 
 #[tokio::test]

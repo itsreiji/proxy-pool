@@ -1,9 +1,9 @@
-//! `/`: the pools page. Traffic summary, endpoint registry, pools and
+//! `/`: the pools page. Traffic, live connections, endpoint registry, pools and
 //! bindings, each with its own empty, loading and error state, plus the
 //! dialogs that edit them.
 
 use crate::{
-    api::ApiClient,
+    api::{ApiClient, ApiError},
     app::Route,
     components::{
         Badge, EmptyState, EnabledBadge, ErrorState, HealthBadge, LoadingState, PageHeader, Tone,
@@ -17,8 +17,8 @@ use crate::{
 use dioxus::prelude::*;
 use proxy_pool_core::{
     api::{
-        BindingSummary, EndpointSummary, EndpointTestReport, Overview, PoolSummary, PoolTestReport,
-        TrafficTotals,
+        BindingSummary, ConnectionSummary, EndpointSummary, EndpointTestReport, Overview,
+        PoolSummary, PoolTestReport, TrafficRow,
     },
     config::Capability,
 };
@@ -69,51 +69,220 @@ fn kind_label(kind: proxy_pool_core::config::EndpointKind) -> &'static str {
     }
 }
 
-/// The traffic summary card from `/api/overview`: totals and one line per
-/// endpoint. It never invents a byte number; M6 adds byte counters.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut unit = 0;
+    let mut scale = 1u64;
+    while unit < UNITS.len() - 1 && bytes / scale >= 1024 {
+        scale *= 1024;
+        unit += 1;
+    }
+    // Truncate, never round up beyond the observed count. u128 covers u64::MAX * 10.
+    let tenths = u128::from(bytes) * 10 / u128::from(scale);
+    format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms > 0 && ms < 1000 {
+        return format!("{ms} ms");
+    }
+    let seconds = ms / 1000;
+    let (days, hours, minutes, seconds) = (
+        seconds / 86_400,
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60,
+    );
+    if days > 0 {
+        format!("{days}d {hours}h {minutes}m {seconds}s")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m {seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn format_coverage(count: u64, attempts: u64) -> String {
+    format!("{count}/{attempts}")
+}
+
+fn traffic_row_key(row: &TrafficRow) -> String {
+    let kind = if row.kind == "removed" {
+        "endpoint"
+    } else {
+        row.kind.as_str()
+    };
+    format!("{kind}:{}", row.id.as_deref().unwrap_or_default())
+}
+
 #[component]
-fn TrafficCard(
-    totals: TrafficTotals,
-    generated_at: String,
-    endpoints: Vec<EndpointSummary>,
-) -> Element {
-    let stats = vec![
-        ("Attempts", totals.attempts.to_string()),
-        ("Successes", totals.successes.to_string()),
-        ("Failures", totals.failures.to_string()),
-        ("In flight", totals.in_flight.to_string()),
-        ("Mean latency", latency_label(totals.latency_ms)),
-    ];
-    let quiet = totals.attempts == 0 && totals.in_flight == 0;
+fn TrafficCard(mut overview: Resource<Result<Overview, ApiError>>) -> Element {
+    let busy = overview.state()() == UseResourceState::Pending;
+    let data = overview.value()();
+    let reload = EventHandler::new(move |_| {
+        if !overview.pending() {
+            overview.restart();
+        }
+    });
     rsx! {
-        section { class: "card traffic-card", aria_label: "Traffic summary",
+        section { class: "card section observability", aria_label: "Traffic summary",
             header { class: "section__header",
                 h2 { class: "section__title", "Traffic" }
-                span { class: "section__meta mono", "snapshot {generated_at}" }
-            }
-            dl { class: "traffic-grid",
-                for (label, value) in stats {
-                    div { key: "{label}", class: "traffic-stat",
-                        dt { class: "traffic-stat__label", "{label}" }
-                        dd { class: "traffic-stat__value mono", "{value}" }
-                    }
+                if let Some(Ok(snapshot)) = &data {
+                    span { class: "section__meta mono", "snapshot {snapshot.generated_at}" }
+                }
+                button {
+                    r#type: "button",
+                    class: "button",
+                    disabled: busy,
+                    onclick: move |_| reload.call(()),
+                    if busy { "Refresh traffic (loading...)" } else { "Refresh traffic" }
                 }
             }
-            if quiet {
-                p { class: "traffic-note", "No traffic recorded yet. Requests through the proxy appear here." }
+            p { class: "observability__note",
+                "Since start; resets on restart. Unknown-length uploads count as attempts without bytes. Health tests are excluded. Known uploads and complete downloads are counts over attempts. Byte units and durations are truncated; exact values are available on hover."
             }
-            if !endpoints.is_empty() {
-                ul { class: "traffic-endpoints",
-                    for endpoint in endpoints {
-                        li { key: "{endpoint.id}", class: "traffic-endpoint",
-                            span { class: "traffic-endpoint__name", "{endpoint.name}" }
-                            HealthBadge { health: endpoint.health.clone() }
-                            span { class: "traffic-endpoint__counts mono",
-                                "{endpoint.attempts} sent, {endpoint.successes} ok, {endpoint.failures} failed, {endpoint.in_flight} in flight, {latency_label(endpoint.latency_ms)}"
+            if busy {
+                LoadingState { label: "Loading traffic from /api/overview".to_string() }
+            }
+            match data {
+                Some(Err(error)) if !busy => rsx! {
+                    ErrorState { message: error.to_string(), on_retry: Some(reload) }
+                },
+                Some(Ok(data)) if data.routes.is_empty() => rsx! {
+                    EmptyState { message: "No traffic recorded yet. Requests through the proxy appear here.".to_string() }
+                },
+                Some(Ok(data)) => rsx! {
+                    if data.routes.iter().all(|row| row.attempts == 0) {
+                        p { class: "observability__note", "No traffic recorded yet. Requests through the proxy appear here." }
+                    }
+                    div { class: "table-wrap", tabindex: "0", role: "region", aria_label: "Traffic table, scroll horizontally for all columns",
+                        table { class: "table observation-table", aria_label: "Traffic by route",
+                            thead {
+                                tr {
+                                    th { scope: "col", "Route" }
+                                    th { scope: "col", class: "numeric", "Upload" }
+                                    th { scope: "col", class: "numeric", "Download" }
+                                    th { scope: "col", class: "numeric", "Attempts" }
+                                    th { scope: "col", class: "numeric", "Known uploads" }
+                                    th { scope: "col", class: "numeric", "Complete downloads" }
+                                    th { scope: "col", class: "numeric", "Send failures" }
+                                    th { scope: "col", class: "numeric", "Cancelled" }
+                                    th { scope: "col", class: "numeric", "Download errors" }
+                                }
+                            }
+                            tbody {
+                                for row in data.routes {
+                                    tr { key: "{traffic_row_key(&row)}", class: if row.kind == "overall" { "traffic-row--overall" } else { "" },
+                                        th { scope: "row", class: "observation-table__identity",
+                                            div { class: "cell-stack",
+                                                span { class: "cell-primary", "{row.route}" }
+                                                if let Some(id) = &row.id {
+                                                    span { class: "cell-meta mono", "{id}" }
+                                                }
+                                                if row.kind == "removed" {
+                                                    div { Badge { label: "Removed".to_string(), tone: Tone::Neutral } }
+                                                }
+                                            }
+                                        }
+                                        td { class: "numeric mono", title: "{row.upload_bytes} B", "{format_bytes(row.upload_bytes)}" }
+                                        td { class: "numeric mono", title: "{row.download_bytes} B", "{format_bytes(row.download_bytes)}" }
+                                        td { class: "numeric mono", "{row.attempts}" }
+                                        td { class: "numeric mono", "{format_coverage(row.known_upload_attempts, row.attempts)}" }
+                                        td { class: "numeric mono", "{format_coverage(row.complete_download_attempts, row.attempts)}" }
+                                        td { class: "numeric mono", "{row.send_failures}" }
+                                        td { class: "numeric mono", "{row.cancelled_downloads}" }
+                                        td { class: "numeric mono", "{row.download_errors}" }
+                                    }
+                                }
                             }
                         }
                     }
+                },
+                _ => rsx! {},
+            }
+        }
+    }
+}
+
+#[component]
+fn ConnectionsTable(
+    mut connections: Resource<Result<Vec<ConnectionSummary>, ApiError>>,
+) -> Element {
+    let busy = connections.state()() == UseResourceState::Pending;
+    let reload = EventHandler::new(move |_| {
+        if !connections.pending() {
+            connections.restart();
+        }
+    });
+    rsx! {
+        section { class: "card section observability", aria_label: "Active connections",
+            header { class: "section__header",
+                h2 { class: "section__title", "Connections" }
+                div { class: "section__actions",
+                    button {
+                        r#type: "button",
+                        class: "button",
+                        disabled: busy,
+                        onclick: move |_| reload.call(()),
+                        if busy { "Refresh connections (loading...)" } else { "Refresh connections" }
+                    }
                 }
+            }
+            p { class: "observability__note", "Snapshot on load, refresh and after actions. No automatic refresh. Route IDs are not selected while connecting." }
+            if busy {
+                LoadingState { label: "Loading connections from /api/connections".to_string() }
+            }
+            match connections.value()() {
+                Some(Err(error)) if !busy => rsx! {
+                    ErrorState { message: error.to_string(), on_retry: Some(reload) }
+                },
+                Some(Ok(rows)) if rows.is_empty() => rsx! {
+                    EmptyState { message: "No active connections.".to_string() }
+                },
+                Some(Ok(rows)) => rsx! {
+                    div { class: "table-wrap", tabindex: "0", role: "region", aria_label: "Connections table, scroll horizontally for all columns",
+                        table { class: "table observation-table", aria_label: "Active connections",
+                            thead {
+                                tr {
+                                    th { scope: "col", "Client" }
+                                    th { scope: "col", "Listener" }
+                                    th { scope: "col", "Target" }
+                                    th { scope: "col", "Pool" }
+                                    th { scope: "col", "Endpoint" }
+                                    th { scope: "col", class: "numeric", "Up" }
+                                    th { scope: "col", class: "numeric", "Down" }
+                                    th { scope: "col", class: "numeric", "Duration" }
+                                }
+                            }
+                            tbody {
+                                for row in rows {
+                                    tr { key: "{row.id}",
+                                        th { scope: "row", class: "observation-table__identity",
+                                            div { class: "cell-stack",
+                                                span { class: "mono", "{row.client}" }
+                                                span { class: "cell-meta", "#{row.id}, {row.state}" }
+                                            }
+                                        }
+                                        td { "{row.listener}" }
+                                        td { class: "mono observation-table__identity", "{row.target}" }
+                                        td { class: "mono observation-table__identity", "{row.pool.as_deref().unwrap_or(\"Not selected\")}" }
+                                        td { class: "mono observation-table__identity", "{row.endpoint.as_deref().unwrap_or(\"Not selected\")}" }
+                                        td { class: "numeric mono", title: "{row.up_bytes} B", "{format_bytes(row.up_bytes)}" }
+                                        td { class: "numeric mono", title: "{row.down_bytes} B", "{format_bytes(row.down_bytes)}" }
+                                        td { class: "numeric mono", title: "{row.duration_ms} ms", "{format_duration(row.duration_ms)}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => rsx! {},
             }
         }
     }
@@ -348,10 +517,16 @@ pub fn Pools() -> Element {
     let mut testing = use_signal(|| None::<String>);
 
     let api_overview = api.clone();
-    let mut overview = use_resource(move || {
+    let overview = use_resource(move || {
         let api = api_overview.clone();
         refresh();
-        async move { api.get::<Overview>("/overview").await }
+        async move { api.overview().await }
+    });
+    let api_connections = api.clone();
+    let connections = use_resource(move || {
+        let api = api_connections.clone();
+        refresh();
+        async move { api.connections().await }
     });
     let api_endpoints = api.clone();
     let mut endpoints = use_resource(move || {
@@ -416,6 +591,7 @@ pub fn Pools() -> Element {
             };
             testing.set(None);
             open.set(OpenDialog::TestResults(results));
+            refresh.set(refresh() + 1);
         });
     });
     let delete_endpoint = EventHandler::new(move |endpoint: EndpointSummary| {
@@ -471,6 +647,7 @@ pub fn Pools() -> Element {
             };
             testing.set(None);
             open.set(OpenDialog::TestResults(results));
+            refresh.set(refresh() + 1);
         });
     });
     let delete_pool = EventHandler::new(move |pool: PoolSummary| {
@@ -549,25 +726,11 @@ pub fn Pools() -> Element {
         section { class: "page",
             PageHeader {
                 title: "Pools".to_string(),
-                subtitle: Some("Traffic, endpoints, pools and bindings for this daemon.".to_string()),
+                subtitle: Some("Traffic, connections, endpoints, pools and bindings for this daemon.".to_string()),
             }
 
-            match overview.value()() {
-                None => rsx! { LoadingState { label: "Loading the traffic summary".to_string() } },
-                Some(Err(error)) => rsx! {
-                    ErrorState {
-                        message: error.to_string(),
-                        on_retry: Some(EventHandler::new(move |_| overview.restart())),
-                    }
-                },
-                Some(Ok(data)) => rsx! {
-                    TrafficCard {
-                        totals: data.totals,
-                        generated_at: data.generated_at,
-                        endpoints: data.endpoints,
-                    }
-                },
-            }
+            TrafficCard { overview }
+            ConnectionsTable { connections }
 
             section { class: "card section",
                 header { class: "section__header",
@@ -814,6 +977,88 @@ pub fn Pools() -> Element {
 mod tests {
     use super::*;
     use proxy_pool_core::config::EndpointKind;
+
+    #[test]
+    fn bytes_and_durations_format_honestly() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(65_000), "1m 5s");
+    }
+
+    #[test]
+    fn byte_units_do_not_round_up_or_overflow() {
+        for (bytes, expected) in [
+            (1, "1 B"),
+            (1023, "1023 B"),
+            (1025, "1.0 KiB"),
+            (1_048_575, "1023.9 KiB"),
+            (1_048_576, "1.0 MiB"),
+            (1 << 30, "1.0 GiB"),
+            (1 << 40, "1.0 TiB"),
+            (1 << 50, "1.0 PiB"),
+            (1 << 60, "1.0 EiB"),
+            (u64::MAX, "15.9 EiB"),
+        ] {
+            assert_eq!(format_bytes(bytes), expected, "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn durations_preserve_subseconds_and_support_the_entire_u64_range() {
+        for (ms, expected) in [
+            (1, "1 ms"),
+            (999, "999 ms"),
+            (1_000, "1s"),
+            (59_999, "59s"),
+            (60_000, "1m 0s"),
+            (3_600_000, "1h 0m 0s"),
+            (90_061_000, "1d 1h 1m 1s"),
+            (u64::MAX, "213503982334d 14h 25m 51s"),
+        ] {
+            assert_eq!(format_duration(ms), expected, "{ms} ms");
+        }
+    }
+
+    #[test]
+    fn coverage_is_a_count_over_attempts_even_when_zero_or_large() {
+        assert_eq!(format_coverage(0, 0), "0/0");
+        assert_eq!(format_coverage(2, 3), "2/3");
+        assert_eq!(
+            format_coverage(u64::MAX - 1, u64::MAX),
+            "18446744073709551614/18446744073709551615"
+        );
+    }
+
+    #[test]
+    fn route_identity_survives_renaming_and_endpoint_removal() {
+        let mut row = TrafficRow {
+            route: "Repeated name".into(),
+            kind: "endpoint".into(),
+            id: Some("ep_a".into()),
+            upload_bytes: 0,
+            download_bytes: 0,
+            attempts: 0,
+            known_upload_attempts: 0,
+            complete_download_attempts: 0,
+            send_failures: 0,
+            cancelled_downloads: 0,
+            download_errors: 0,
+        };
+        assert_eq!(traffic_row_key(&row), "endpoint:ep_a");
+        row.route = "Renamed".into();
+        assert_eq!(traffic_row_key(&row), "endpoint:ep_a");
+        row.kind = "removed".into();
+        assert_eq!(traffic_row_key(&row), "endpoint:ep_a");
+        row.kind = "pool".into();
+        assert_eq!(traffic_row_key(&row), "pool:ep_a");
+        row.id = None;
+        row.kind = "overall".into();
+        assert_eq!(traffic_row_key(&row), "overall:");
+        row.kind = "direct".into();
+        assert_eq!(traffic_row_key(&row), "direct:");
+    }
 
     fn row(name: &str, enabled: bool, kind: EndpointKind) -> EndpointSummary {
         EndpointSummary {

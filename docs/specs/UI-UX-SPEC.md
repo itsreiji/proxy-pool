@@ -1,32 +1,83 @@
 # UI/UX specification
 
-Status: Implemented M5 (`crates/ui` Dioxus web app, `crates/server` axum API),
+Status: Implemented locally through M6 (`crates/ui` Dioxus web app, `crates/server` axum API),
 with the deviations recorded below. It is grounded in DESIGN.md and
 docs/PLAN.md (sections 4.2, 6 and 7).
 
-M5 delivered with these deviations from the target spec:
+M6 Task 14 replaces the reduced traffic card with per-route payload counters
+and adds the active connections table below it. Each has an independent
+load, Refresh and error Retry using the authenticated API. Both reload after
+page actions; neither uses a timer. Retained automated Chromium fixture evidence
+is recorded in `docs/verification.md`, not real-provider or human-manual approval.
+
+M6 Task 15 adds the endpoint Logs tab and manual route test. Logs are explicitly
+process-wide, not filtered to the selected endpoint. The native minimum-level
+select, manual Refresh/Retry and authenticated Download use the same severity
+floor; the table preserves the API's newest-first order (up to 200 entries),
+while Download includes all retained matching entries oldest-first. Times are
+exact Unix seconds with three decimal places, labelled as UTC epoch time rather
+than local time, including the full unsigned 64-bit timestamp range.
+
+M6 Task 16 replaces the read-only listener summary with independent proxy and
+web forms. Proxy edits cover bind, HTTP/HTTPS/SOCKS5, username, password, TLS
+certificate/key paths, connect timeout and connection limit. Web edits cover
+bind, username, password and JWT session TTL, never the JWT secret. The saved
+timeout and TTL come from the safe settings summary, not client defaults.
+
+All edits apply after restart, including web credentials and TTL. The running
+listeners, login and current session remain unchanged until then. Each successful
+PATCH updates only its still-mounted submitting form from the returned summary
+and clears that form's password. Request completion and restart notification
+belong to the app root, so a successful save still shows the existing restart
+banner after navigation unmounts the form. This owner retains only the browser
+request and safe completion, not plaintext DTOs, drafts or form callbacks. Old
+completion cannot update a remounted form. There is no post-save GET or automatic
+refresh to race with a sibling's dirty draft or in-flight save. Navigating away
+discards drafts; remounted forms read authoritative saved settings with blank
+passwords and TLS path inputs.
+
+Passwords are empty, masked, `autocomplete="new-password"` inputs. Blank keeps
+the stored hash; failures retain the draft for retry. TLS inputs start empty
+with an honest saved/not-saved hint because the API never exposes paths. Blank
+keeps a path, the explicit Clear saved path checkbox clears it, and typed text
+replaces it. HTTPS validation uses the effective saved/new/cleared pair. Bind
+parsing remains server-side. Client numbers use checked unsigned integer parsing;
+the connection limit is bounded to 1..=1,000,000 and the session TTL to
+1..=10,080 minutes, matching server validation.
+Settings request errors discard server text and codes, retain safe method/path/
+status context and give generic retry guidance. Bind and username bytes are
+sent unchanged rather than silently normalized. Validation focuses the first
+invalid field; request progress/outcomes are announced and focused unless the
+operator has moved outside the submitting form, so sibling typing is not
+interrupted by a late response. Busy disables
+only the submitting form and retains its Save action label. Initial loading and
+failure/Retry use the shared states. Relay information remains read-only.
+
+The Overview route form defaults to `example.com:443`, accepts a public
+`host:port` or `[IPv6]:port`, and rejects URLs, userinfo, malformed names and
+ports outside 1..=65535. Only tunnel-capable endpoints have a submit control;
+others show the unavailable reason, including fetch-only endpoints. Disabled
+or dead tunnel endpoints remain manually testable. The form retains its action
+label while busy, renders an ok/latency or safe failure result, and explicitly
+does not update routing health or traffic. Changing endpoint discards pending
+tab requests/results; changing the log floor cancels the prior resource future
+and hides stale results. Already-sent HTTP requests may still finish on the
+server. Hidden tab panels retain their state, so a route test survives a tab
+switch, but not endpoint navigation. There is no automatic refresh timer.
+
+Remaining deviations from the target spec after M6:
 
 - The API is plain JSON REST under `/api`, not Dioxus server functions; the
   UI uses `gloo-net` (see `docs/specs/API-SPEC.md` section 4).
-- The listeners and credentials page is read-only: listener state,
-  credential presence and TLS presence (not file paths) are shown as text,
-  with a "changes apply after restart" note. Editing and rotation are M6.
-- Connections, logs and the endpoint detail logs tab are deferred to M6;
-  endpoint detail has overview and traffic tabs only.
-- Export and import use a read-only textarea, not a file picker.
+- Export uses a read-only textarea; import accepts pasted TOML, not a file picker.
 - The Cloudflare deploy dialog is deferred until a Cloudflare deploy client
   exists; the Vercel deploy dialog and manual endpoint dialog are shipped.
-- The traffic card is the reduced card: overall totals plus per-endpoint
-  attempts, successes, failures, in-flight and latency. It has no per-route
-  or byte columns, no removed-endpoint rows and no dedicated Refresh control
-  (it refreshes after a mutation and through the error Retry). The busy and
-  error states are the shared loading and error blocks.
 - Bulk selection and sort controls are not in the UI (the server endpoints
   exist); filters are search plus enabled.
-- The end-to-end route test is deferred to M6.
 - The shipped CSS has one 600px breakpoint, horizontally scrollable tables
   and the 44px tap targets described below; the sticky name column is not
-  shipped.
+  shipped. The exact 960/640px layouts and full-screen dialog sheets remain
+  unimplemented; the responsive section below distinguishes targets from source.
 
 ## Principles inherited from DESIGN.md
 
@@ -56,7 +107,7 @@ The six pages come from docs/PLAN.md section 7. The app is a Dioxus web app
 | --- | --- |
 | Login | Establish the operator session. |
 | Proxy pools (default) | See traffic and health, then manage endpoints and pools. |
-| Endpoints detail | Inspect one endpoint: overview and traffic (logs are M6). |
+| Endpoints detail | Inspect endpoint facts/traffic, test its tunnel and read process-wide logs. |
 | Listeners and credentials | Control where the proxy listens and who may use it. |
 | Bindings | Decide which pool each client or listener uses, in priority order. |
 | Settings | Theme, log level, export/import, about/version. |
@@ -71,17 +122,40 @@ traffic card, registry table, dialogs.
 
 ### Traffic card
 
-M5 ships the reduced card; PLAN 6.1.1, 6.1.2 and 6.1.4 are M6.
+M6 Task 14 consumes `Overview.routes` directly, not legacy endpoint totals.
 
-- Rows: overall totals plus one line per endpoint (M5). Pool subtotal,
-  direct and removed endpoints by id are M6.
-- Columns: attempts, successes, failures, in-flight and mean latency (M5).
-  The byte and upload/download columns are M6 and are never invented.
+- Rows: overall, pool subtotals, direct, endpoints and retained removed
+  endpoints in API order. Labels and IDs are both visible; removed endpoints
+  carry a Removed badge. Keys use route kind and ID, stable across renames
+  and endpoint removal, not labels or array positions.
+- Columns: route, upload, download, attempts, known uploads/attempts,
+  complete downloads/attempts, send failures, cancelled and download errors.
+  Coverage is a count ratio, including `0/0`, never an invented percentage.
+- Byte values use binary units through EiB, truncated to one decimal without
+  overflow. Durations retain subsecond milliseconds and otherwise truncate
+  to whole seconds, with days/hours/minutes as needed. Native title attributes
+  expose exact bytes or milliseconds; the note states the truncation.
 - Totals are since start and reset on restart. Health tests are not counted
   (PLAN 6.1.3).
-- There is no timer and no dedicated Refresh button in M5: the card reloads
-  after a mutation, and a failed load shows the error with Retry
-  (PLAN 6.1.4 is partially met).
+- Refresh traffic reads `/api/overview` once. Refresh connections reads
+  `/api/connections` once. Each retains its action label plus a loading word
+  and is disabled until its own request settles. Failures use the shared
+  error block with the failing API path and Retry. During refresh the prior
+  successful snapshot remains visible alongside the shared loading block.
+- No timer: both snapshots reload on load, manual refresh/retry and after
+  save, delete, deploy or manual endpoint/pool test actions.
+
+### Connections table
+
+- The independent `/api/connections` resource renders client, listener,
+  target, pool ID, endpoint ID, up, down and duration. The client cell also
+  shows stable connection ID and dispatch state. Null route IDs say
+  "Not selected", never imply direct routing while still connecting.
+- Empty: "No active connections." Loading and errors use the shared state
+  blocks. A traffic failure never hides connections, or vice versa.
+- Both observability views use native tables with column and row headers,
+  and focusable, named horizontal scroll regions. Overflow is contained to
+  each table at narrow widths, not the page. Long identities wrap.
 
 ### Registry table
 
@@ -112,7 +186,7 @@ until a Cloudflare deploy client exists.
 
 ### Dialogs
 
-- Deploy Cloudflare (PLAN 6.4): deferred to M6; no Cloudflare deploy client
+- Deploy Cloudflare (PLAN 6.4): deferred beyond M6; no Cloudflare deploy client
   exists. The dialog is not rendered, so there is no dead control.
 - Deploy Vercel (PLAN 6.5): project name, approved origins and access token.
   The token is used once and never stored, an existing project is reused, and
@@ -130,15 +204,15 @@ until a Cloudflare deploy client exists.
 - Test (PLAN 6.8): endpoint health is an authenticated HEAD expecting 204,
   with latency and error text. A pool test is a bounded fan-out over enabled
   members with a per-member outcome. The route test (a tunnel through the
-  selected endpoint to a known HTTPS target) is deferred to M6; M5 renders no
-  control for it.
+  selected endpoint to a target host/port) ships in M6 Task 15. It opens and
+  closes the tunnel only, not an HTTPS request, and never writes routing health.
 
 ## Component inventory
 
 | Component | Use and states |
 | --- | --- |
-| Table | Registry, pools, bindings, members and traffic endpoints. Hover `--pill`, selected `--accent-soft`, 36px minimum row height. Active connections are M6. |
-| Traffic card | Metrics grid with a header, snapshot time and the shared loading and error states. No Refresh action in M5. |
+| Table | Registry, pools, bindings, members, traffic routes and active connections. Hover `--pill`, selected `--accent-soft`, 36px minimum row height. |
+| Traffic card | Route table, snapshot time, Refresh traffic and independent shared loading/error states (M6 Task 14). |
 | Status dot with text label | Health: Unknown, Healthy, Dead. Always a dot plus a word or adjacent count, never color alone. |
 | Pill filters | Segmented enabled filter plus a search input (M5). The selected pill uses `--accent-soft` and stays readable in both themes. |
 | Dialog | Deploy, add, edit, test, delete. 10px radius, shadow only here (elevation is meaningful only for overlays). |
@@ -156,12 +230,18 @@ until a Cloudflare deploy client exists.
 - Busy actions keep their label and add a busy word ("Testing..."), stay disabled until the request settles, and report the outcome in place.
 - Keyboard flow: Tab follows reading order; filters, table row actions and dialog controls are all real focusable elements. Bulk selection (the tri-state header checkbox) is not shipped in M5; the server bulk endpoint exists.
 - Focus management: opening a dialog moves focus into it, Tab and Shift+Tab are trapped, and closing returns focus to the trigger. A failed submit shows inline errors tied to their fields. Focus-on-route-change is not implemented.
-- Errors use the alert role. The traffic counters update on load and after a mutation, not on a tick.
+- Errors use the alert role. Traffic and connections update on load, explicit refresh/retry and after page actions, not on a tick.
 
 ## Accessibility
 
-- WCAG AA contrast in both themes, verified with the antislop-human contrast checker. Both themes ship.
-- Keyboard complete: every control, table action, menu and dialog is reachable and operable.
+- WCAG AA contrast and complete keyboard operation are design requirements.
+  Both themes ship. Tasks 14-16 retain sampled computed contrast, native-control,
+  keyboard/focus and reflow assertions for the changed surfaces in local Chromium.
+  This is not a whole-product WCAG or cross-browser certification; screen-reader
+  sessions, Firefox/WebKit, physical devices and native browser zoom were unrun.
+- Endpoint Overview/Traffic/Logs tabs use roving tabindex, wrapping left/right
+  arrows and Home/End selection. Recorded keyboard checks are scoped to the
+  controls/checklists in `docs/verification.md`, not every M5 control.
 - Focus ring: 2px `--accent` with 1px offset, never removed.
 - `prefers-reduced-motion` is respected for every transition.
 - Status is never carried by color alone: dots have text labels or adjacent counts.
@@ -178,12 +258,18 @@ until a Cloudflare deploy client exists.
 ## Responsive behavior
 
 The operator may use a laptop, so the layout must survive narrow widths without hiding data.
+The following three width-specific rules are target layouts, not implemented
+breakpoints; shipped CSS still has one 600px breakpoint and contained table
+scrolling. M6 Chromium width sweeps do not establish these exact target layouts.
 
 - 960px and wider: full table, all columns, dialogs at most 560px wide.
 - Below 960px: the registry table keeps its columns and becomes a horizontally scrollable region with a sticky name column and a visible scrollbar. Row detail expands below the row instead of beside it. This is a table-first product, so it does not become a card list.
-- Below 640px: filters wrap to multiple lines, the traffic card stacks its columns, page actions move under the title, and dialogs become full-screen sheets with a close button.
+- Below 640px: filters and traffic headers wrap, observability table columns stay in their own scroll regions, page actions move under the title, and dialogs become full-screen sheets with a close button.
 - Dialogs scroll internally; the page behind does not scroll while a dialog is open.
 - Tap targets are at least 44 by 44 CSS pixels.
+- M6 observability tables retain every column inside keyboard-focusable
+  scroll regions at all widths, with a shrinkable page grid to prevent
+  min-content table widths from causing page overflow.
 
 ## Non-goals
 
@@ -195,8 +281,8 @@ From DESIGN.md: no gradient hero, no glassmorphism, no glow, no bento grid, no d
 | --- | --- | --- | --- | --- |
 | Login | n/a | Submit busy | "Sign in failed. Check the username and password." | Submit disabled until both fields are filled |
 | Proxy pools | "No pools yet. Deploy a relay or add an endpoint." | Skeleton traffic rows and table rows | Message, Retry, and the failing endpoint | Fetch-only rows marked; actions disabled while a test runs |
-| Endpoints detail | "No traffic recorded yet." | Skeleton cards per tab | Tab-scoped message and Retry | The route test is M6 and has no control |
-| Listeners and credentials | n/a, the summary is a singleton | Skeleton block | Message and Retry | Read-only: listener state, credential presence and TLS presence as text |
+| Endpoints detail | No traffic, no logs at the selected floor, or no route result yet | Skeleton cards per tab; disabled busy actions | Tab-scoped message and Retry; route failures can be retried with Test route | Non-tunnel route test shows its unavailable reason; disabled/dead tunnel endpoints can be tested |
+| Listeners and credentials | n/a, the summary is a singleton | Skeleton block; per-form Saving status | Safe message and Retry; labelled validation errors | Only the submitting form is disabled; saved edits wait for restart |
 | Bindings | "No bindings yet. Bind a pool to a listener." | Skeleton table | Message and Retry | Legacy fallback disabled when no fallback pool is bound |
 | Settings | n/a | Skeleton block | Message and Retry | Import disabled while the pasted TOML is empty or an import is running |
 

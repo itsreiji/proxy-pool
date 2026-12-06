@@ -18,6 +18,7 @@ path = "src/main.rs"
 proxy-pool-core.workspace = true
 dioxus = { workspace = true, features = ["web", "router"] }
 dioxus-router.workspace = true
+futures-util.workspace = true
 gloo-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true

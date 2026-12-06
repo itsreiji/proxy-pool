@@ -2,7 +2,9 @@
 //! stats and selection state, without dispatching any request.
 
 use std::{
+    fmt,
     future::Future,
+    io::{self, Write},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -19,14 +21,17 @@ use proxy_pool_core::{
     },
     fetch::{FetchTarget, OriginPolicy},
     health::HealthStatus,
+    observability::{LogBuffer, LogLevel},
     pool::Resolution,
+    stats::TrafficSnapshot,
     strategy::{SelectionKey, Strategy},
 };
 use proxy_pool_proxy::{
-    pool::{FetchClientFactory, PoolCapability, PoolRuntime},
+    observe::ConnectionRegistry,
+    pool::{FetchClientFactory, PoolCapability, PoolRuntime, SharedRuntime},
     server::ProxyServer,
 };
-use proxy_pool_transport::fetch::FetchClient;
+use proxy_pool_transport::{Error as TransportError, fetch::FetchClient};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -625,6 +630,65 @@ const ROOT: &[u8] = include_bytes!("fixtures/relay-test-root.der");
 const WAIT: Duration = Duration::from_secs(10);
 const TARGET_PATH: &str = "/v1/messages?stream=1";
 
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CaptureWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("capture lock")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Forwards tracing events into the same buffer the application serves from.
+struct BufferLayer {
+    logs: Arc<LogBuffer>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BufferLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut message = String::new();
+        event.record(&mut MessageVisitor(&mut message));
+        let level = match *event.metadata().level() {
+            tracing::Level::TRACE => LogLevel::Trace,
+            tracing::Level::DEBUG => LogLevel::Debug,
+            tracing::Level::INFO => LogLevel::Info,
+            tracing::Level::WARN => LogLevel::Warn,
+            tracing::Level::ERROR => LogLevel::Error,
+        };
+        self.logs.push(level, event.metadata().target(), &message);
+    }
+}
+
+struct MessageVisitor<'a>(&'a mut String);
+
+impl MessageVisitor<'_> {
+    fn append(&mut self, field: &tracing::field::Field, value: &str) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        self.0.push_str(field.name());
+        self.0.push('=');
+        self.0.push_str(value);
+    }
+}
+
+impl tracing::field::Visit for MessageVisitor<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.append(field, value);
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        self.append(field, &format!("{value:?}"));
+    }
+}
+
 fn roots() -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     roots
@@ -774,6 +838,36 @@ impl RelayConn {
 
     async fn write_all(&mut self, bytes: &[u8]) -> bool {
         self.stream.write_all(bytes).await.is_ok()
+    }
+
+    async fn read_body(&mut self, head: &[u8]) -> Vec<u8> {
+        let end = head
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = std::str::from_utf8(&head[..end])
+            .unwrap()
+            .to_ascii_lowercase();
+        let length = headers.lines().find_map(|line| {
+            line.strip_prefix("content-length:")
+                .map(|value| value.trim().parse::<usize>().unwrap())
+        });
+        let mut body = head[end..].to_vec();
+        loop {
+            if let Some(length) = length {
+                if body.len() >= length {
+                    body.truncate(length);
+                    return body;
+                }
+            } else if let Some(body) = parse_chunks(&body) {
+                return body;
+            }
+            let mut chunk = [0; 1024];
+            let read = self.stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "fixture upload ended early");
+            body.extend_from_slice(&chunk[..read]);
+        }
     }
 }
 
@@ -1058,6 +1152,725 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn assert_fetch_rows(pools: &PoolRuntime, expected: TrafficSnapshot) {
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(
+        pools.shared.pool_counters("pool_fetch").snapshot(),
+        expected
+    );
+    assert_eq!(
+        pools.stats("ep_fetch").unwrap().traffic().snapshot(),
+        expected
+    );
+    assert_eq!(pools.shared.direct.snapshot(), TrafficSnapshot::default());
+    assert_eq!(pools.stats("ep_fetch").unwrap().in_flight(), 0);
+    assert!(pools.shared.connections.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn known_and_unknown_fetch_bodies_count_payload_and_keep_one_live_row() {
+    for known in [true, false] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&release);
+        let relay = start_relay(move |_, mut connection| {
+            let gate = Arc::clone(&gate);
+            async move {
+                let head = connection.read_head().await;
+                assert_eq!(connection.read_body(&head).await, b"upload!");
+                connection.write_all(&chunked_head(200, "OK")).await;
+                connection.write_all(&chunk(b"first")).await;
+                gate.notified().await;
+                connection.write_all(&chunk(b"second")).await;
+                connection
+                    .write_all(b"0\r\nx-fixture: not payload\r\n\r\n")
+                    .await;
+            }
+        })
+        .await;
+        let cfg = config(
+            vec![fetch_endpoint("ep_fetch", &relay, ORIGIN)],
+            vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+            vec![binding("http", &["pool_fetch"], false)],
+        );
+        let (proxy, pools) = start_fetch_proxy(&cfg).await;
+        assert_fetch_rows(&pools, TrafficSnapshot::default());
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let framing = if known {
+            "Content-Length: 7"
+        } else {
+            "Transfer-Encoding: chunked\r\nTrailer: x-fixture"
+        };
+        client.write_all(format!("POST {ORIGIN}/payload?not-in-row=1 HTTP/1.1\r\nHost: api.example\r\n{framing}\r\n\r\n").as_bytes()).await.unwrap();
+        let payload = if known {
+            b"upload!".as_slice()
+        } else {
+            b"2\r\nup\r\n5\r\nload!\r\n0\r\nx-fixture: not payload\r\n\r\n".as_slice()
+        };
+        client.write_all(payload).await.unwrap();
+        let (status, _, _) = read_head(&mut client).await;
+        assert_eq!(status, 200);
+        wait_until("live fetch prefix", || {
+            pools
+                .shared
+                .connections
+                .snapshot()
+                .first()
+                .is_some_and(|row| row.down_bytes == 5)
+        })
+        .await;
+        let rows = pools.shared.connections.snapshot();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.client, client.local_addr().unwrap().to_string());
+        assert_eq!(row.target, "api.example:443");
+        assert_eq!(row.listener, "http");
+        assert_eq!(row.state, "active");
+        assert_eq!(row.pool.as_deref(), Some("pool_fetch"));
+        assert_eq!(row.endpoint.as_deref(), Some("ep_fetch"));
+        assert_eq!(row.up_bytes, 7);
+        assert_eq!(pools.stats("ep_fetch").unwrap().in_flight(), 1);
+        release.notify_one();
+        wait_until("fetch EOF", || {
+            pools.shared.connections.snapshot().is_empty()
+        })
+        .await;
+        assert_fetch_rows(
+            &pools,
+            TrafficSnapshot {
+                attempts: 1,
+                successes: 1,
+                known_upload_attempts: u64::from(known),
+                upload_bytes: 7,
+                download_bytes: 11,
+                complete_download_attempts: 1,
+                ..TrafficSnapshot::default()
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_empty_fetch_response_counts_complete_without_polling_payload() {
+    let relay = start_relay(|_, mut connection| async move {
+        connection.read_head().await;
+        connection
+            .write_all(&fixed_response(204, "No Content", b""))
+            .await;
+    })
+    .await;
+    let cfg = config(
+        vec![fetch_endpoint("ep_fetch", &relay, ORIGIN)],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let (proxy, pools) = start_fetch_proxy(&cfg).await;
+    let mut client = open_absolute(proxy, "GET", &format!("{ORIGIN}/"), "", b"").await;
+    assert_eq!(read_head(&mut client).await.0, 204);
+    wait_until("empty fetch cleanup", || {
+        pools.stats("ep_fetch").unwrap().in_flight() == 0
+    })
+    .await;
+    assert_fetch_rows(
+        &pools,
+        TrafficSnapshot {
+            attempts: 1,
+            successes: 1,
+            known_upload_attempts: 1,
+            complete_download_attempts: 1,
+            ..TrafficSnapshot::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_partial_upload_send_error_counts_only_submitted_body_frames() {
+    let received = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::clone(&received);
+    let relay = start_relay(move |_, mut connection| {
+        let seen = Arc::clone(&seen);
+        async move {
+            let mut request = connection.read_head().await;
+            let end = request
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            while request.len() < end + 3 {
+                let mut buf = [0; 128];
+                let read = connection.stream.read(&mut buf).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buf[..read]);
+            }
+            assert_eq!(&request[end..end + 3], b"abc");
+            seen.notify_one();
+        }
+    })
+    .await;
+    let cfg = config(
+        vec![fetch_endpoint("ep_fetch", &relay, ORIGIN)],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let (proxy, pools) = start_fetch_proxy(&cfg).await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST {ORIGIN}/ HTTP/1.1\r\nHost: api.example\r\nContent-Length: 100\r\n\r\nabc"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    timeout(WAIT, received.notified()).await.unwrap();
+    assert_eq!(read_response(&mut client).await.0, 502);
+    wait_until("send error cleanup", || {
+        pools.stats("ep_fetch").unwrap().in_flight() == 0
+    })
+    .await;
+    assert_eq!(relay.requests(), 1);
+    assert_fetch_rows(
+        &pools,
+        TrafficSnapshot {
+            attempts: 1,
+            failures: 1,
+            known_upload_attempts: 1,
+            upload_bytes: 3,
+            send_failures: 1,
+            ..TrafficSnapshot::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn registry_overflow_does_not_lose_fetch_totals() {
+    let relay = start_relay(|_, mut connection| async move {
+        let head = connection.read_head().await;
+        assert_eq!(connection.read_body(&head).await, b"abc");
+        connection
+            .write_all(&fixed_response(200, "OK", b"done"))
+            .await;
+    })
+    .await;
+    let cfg = config(
+        vec![fetch_endpoint("ep_fetch", &relay, ORIGIN)],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let mut pools = fetch_runtime(&cfg);
+    Arc::get_mut(&mut pools).unwrap().shared.connections = Arc::new(ConnectionRegistry::new(0));
+    let server = ProxyServer::bind_with_options(
+        ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..cfg.proxy.clone()
+        },
+        cfg.relay.clone(),
+        Some(Arc::clone(&pools)),
+    )
+    .unwrap();
+    let proxy = server.local_addr();
+    tokio::spawn(server.serve(std::future::pending()));
+    wait_until("overflow fixture health", || {
+        pools.health.status("ep_fetch") != HealthStatus::Unknown
+    })
+    .await;
+    pools.health.record_success("ep_fetch", Duration::ZERO);
+    assert_eq!(
+        send_absolute(proxy, "POST", &format!("{ORIGIN}/"), "", b"abc").await,
+        (200, b"done".to_vec())
+    );
+    wait_until("overflow cleanup", || {
+        pools.stats("ep_fetch").unwrap().in_flight() == 0
+    })
+    .await;
+    assert_eq!(pools.shared.connections.dropped(), 1);
+    assert_fetch_rows(
+        &pools,
+        TrafficSnapshot {
+            attempts: 1,
+            successes: 1,
+            known_upload_attempts: 1,
+            upload_bytes: 3,
+            download_bytes: 4,
+            complete_download_attempts: 1,
+            ..TrafficSnapshot::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_client_mid_download_records_one_cancelled_fetch() {
+    let relay = start_relay(|_, mut connection| async move {
+        connection.read_head().await;
+        connection.write_all(&chunked_head(200, "OK")).await;
+        connection.write_all(&chunk(b"first")).await;
+        let mut buf = [0];
+        let _ = connection.stream.read(&mut buf).await;
+    })
+    .await;
+    let cfg = config(
+        vec![fetch_endpoint("ep_fetch", &relay, ORIGIN)],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let (proxy, pools) = start_fetch_proxy(&cfg).await;
+    let mut client = open_absolute(proxy, "GET", &format!("{ORIGIN}/"), "", b"").await;
+    assert_eq!(read_head(&mut client).await.0, 200);
+    wait_until("live download prefix", || {
+        pools
+            .shared
+            .connections
+            .snapshot()
+            .first()
+            .is_some_and(|row| row.down_bytes == 5)
+    })
+    .await;
+    drop(client);
+    wait_until("cancelled download cleanup", || {
+        pools.stats("ep_fetch").unwrap().in_flight() == 0
+    })
+    .await;
+    assert_fetch_rows(
+        &pools,
+        TrafficSnapshot {
+            attempts: 1,
+            successes: 1,
+            known_upload_attempts: 1,
+            download_bytes: 5,
+            cancelled_downloads: 1,
+            ..TrafficSnapshot::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn failover_keeps_the_dispatch_row_and_only_the_successful_attempt_has_bytes() {
+    let first = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let first_addr = first.local_addr().unwrap();
+    let opened = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::clone(&opened);
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let first_gate = Arc::clone(&release_first);
+    tokio::spawn(async move {
+        let (probe, _) = first.accept().await.unwrap();
+        drop(probe);
+        let (fetch, _) = first.accept().await.unwrap();
+        seen.notify_one();
+        first_gate.notified().await;
+        drop(fetch);
+    });
+    let release_body = Arc::new(tokio::sync::Notify::new());
+    let body_gate = Arc::clone(&release_body);
+    let relay = start_relay(move |_, mut connection| {
+        let body_gate = Arc::clone(&body_gate);
+        async move {
+            connection.read_head().await;
+            connection.write_all(&chunked_head(200, "OK")).await;
+            connection.write_all(&chunk(b"abc")).await;
+            body_gate.notified().await;
+            connection.write_all(b"0\r\n\r\n").await;
+        }
+    })
+    .await;
+    let mut first = endpoint_at("ep_first", first_addr, ORIGIN);
+    first.max_retries = 0;
+    let mut second = fetch_endpoint("ep_fetch", &relay, ORIGIN);
+    second.max_retries = 0;
+    let cfg = config(
+        vec![first, second],
+        vec![pool(
+            "pool_fetch",
+            Strategy::RoundRobin,
+            &[("ep_first", 1), ("ep_fetch", 1)],
+        )],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let (proxy, pools) = start_fetch_proxy(&cfg).await;
+    let response =
+        tokio::spawn(
+            async move { send_absolute(proxy, "GET", &format!("{ORIGIN}/"), "", b"").await },
+        );
+    timeout(WAIT, opened.notified()).await.unwrap();
+    let rows = pools.shared.connections.snapshot();
+    assert_eq!(rows.len(), 1);
+    let id = rows[0].id;
+    assert_eq!(rows[0].state, "connecting");
+    assert_eq!(rows[0].endpoint.as_deref(), Some("ep_first"));
+    assert_eq!(rows[0].up_bytes, 0);
+    assert_eq!(rows[0].down_bytes, 0);
+    release_first.notify_one();
+    wait_until("second endpoint live prefix", || {
+        pools
+            .shared
+            .connections
+            .snapshot()
+            .first()
+            .is_some_and(|row| row.down_bytes == 3)
+    })
+    .await;
+    let rows = pools.shared.connections.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].state, "active");
+    assert_eq!(rows[0].endpoint.as_deref(), Some("ep_fetch"));
+    release_body.notify_one();
+    assert_eq!(
+        timeout(WAIT, response).await.unwrap().unwrap(),
+        (200, b"abc".to_vec())
+    );
+    wait_until("failover cleanup", || {
+        pools.shared.connections.snapshot().is_empty()
+    })
+    .await;
+    let failure = TrafficSnapshot {
+        attempts: 1,
+        failures: 1,
+        known_upload_attempts: 1,
+        send_failures: 1,
+        ..TrafficSnapshot::default()
+    };
+    let success = TrafficSnapshot {
+        attempts: 1,
+        successes: 1,
+        known_upload_attempts: 1,
+        download_bytes: 3,
+        complete_download_attempts: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(
+        pools.stats("ep_first").unwrap().traffic().snapshot(),
+        failure
+    );
+    assert_eq!(
+        pools.stats("ep_fetch").unwrap().traffic().snapshot(),
+        success
+    );
+    let expected = TrafficSnapshot {
+        attempts: 2,
+        successes: 1,
+        failures: 1,
+        known_upload_attempts: 2,
+        send_failures: 1,
+        download_bytes: 3,
+        complete_download_attempts: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(
+        pools.shared.pool_counters("pool_fetch").snapshot(),
+        expected
+    );
+    assert_eq!(pools.shared.direct.snapshot(), TrafficSnapshot::default());
+    assert_eq!(pools.stats("ep_first").unwrap().in_flight(), 0);
+    assert_eq!(pools.stats("ep_fetch").unwrap().in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_nonreplayable_body_is_not_retried_even_before_any_frame_is_submitted() {
+    let relay = start_relay(|_, mut connection| async move {
+        connection.read_head().await;
+        connection
+            .write_all(&fixed_response(200, "OK", b"unexpected retry"))
+            .await;
+    })
+    .await;
+    let mut refused = endpoint_at("ep_refused", closed_addr().await, ORIGIN);
+    refused.max_retries = 0;
+    let cfg = config(
+        vec![refused, fetch_endpoint("ep_fetch", &relay, ORIGIN)],
+        vec![pool(
+            "pool_fetch",
+            Strategy::RoundRobin,
+            &[("ep_refused", 1), ("ep_fetch", 1)],
+        )],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let (proxy, pools) = start_fetch_proxy(&cfg).await;
+    assert_eq!(
+        send_absolute(proxy, "POST", &format!("{ORIGIN}/"), "", b"abc")
+            .await
+            .0,
+        502
+    );
+    assert_eq!(relay.requests(), 0);
+    let expected = TrafficSnapshot {
+        attempts: 1,
+        failures: 1,
+        known_upload_attempts: 1,
+        send_failures: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(
+        pools.stats("ep_refused").unwrap().traffic().snapshot(),
+        expected
+    );
+    assert_eq!(pools.stats("ep_refused").unwrap().in_flight(), 0);
+    assert_eq!(
+        pools.stats("ep_fetch").unwrap().traffic().snapshot(),
+        TrafficSnapshot::default()
+    );
+    assert_eq!(
+        pools.shared.pool_counters("pool_fetch").snapshot(),
+        expected
+    );
+    assert_eq!(pools.shared.overall.snapshot(), expected);
+    assert_eq!(pools.shared.direct.snapshot(), TrafficSnapshot::default());
+    assert!(pools.shared.connections.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn early_empty_response_headers_release_an_unfinished_upload_once() {
+    let relay = start_relay(|_, mut connection| async move {
+        let request = connection.read_head().await;
+        let end = request
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let mut prefix = request[end..].to_vec();
+        while prefix.len() < 3 {
+            let mut buf = [0; 128];
+            let read = connection.stream.read(&mut buf).await.unwrap();
+            assert!(read > 0);
+            prefix.extend_from_slice(&buf[..read]);
+        }
+        connection
+            .write_all(&fixed_response(204, "No Content", b""))
+            .await;
+        let mut buf = [0];
+        let _ = connection.stream.read(&mut buf).await;
+    })
+    .await;
+    let mut endpoint = fetch_endpoint("ep_fetch", &relay, ORIGIN);
+    endpoint.max_concurrent = 1;
+    let cfg = config(
+        vec![endpoint],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let (proxy, pools) = start_fetch_proxy(&cfg).await;
+    for completed in 1..=2 {
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST {ORIGIN}/ HTTP/1.1\r\nHost: api.example\r\nContent-Length: 100\r\n\r\nabc"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timeout(WAIT, read_head(&mut client)).await.unwrap().0, 204);
+        wait_until("early response upload cleanup", || {
+            pools.shared.connections.snapshot().is_empty()
+        })
+        .await;
+        assert_fetch_rows(
+            &pools,
+            TrafficSnapshot {
+                attempts: completed,
+                successes: completed,
+                known_upload_attempts: completed,
+                upload_bytes: 3 * completed,
+                complete_download_attempts: completed,
+                ..TrafficSnapshot::default()
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_the_proxy_task_finalizes_an_in_progress_fetch() {
+    let relay = start_relay(|_, mut connection| async move {
+        connection.read_head().await;
+        let mut buf = [0; 128];
+        while connection
+            .stream
+            .read(&mut buf)
+            .await
+            .is_ok_and(|read| read > 0)
+        {}
+    })
+    .await;
+    let cfg = config(
+        vec![fetch_endpoint("ep_fetch", &relay, ORIGIN)],
+        vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
+        vec![binding("http", &["pool_fetch"], false)],
+    );
+    let pools = fetch_runtime(&cfg);
+    let server = ProxyServer::bind_with_options(
+        ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..cfg.proxy.clone()
+        },
+        cfg.relay.clone(),
+        Some(Arc::clone(&pools)),
+    )
+    .unwrap();
+    let proxy = server.local_addr();
+    let task = tokio::spawn(server.serve(std::future::pending()));
+    wait_until("cancellation fixture health", || {
+        pools.health.status("ep_fetch") != HealthStatus::Unknown
+    })
+    .await;
+    pools.health.record_success("ep_fetch", Duration::ZERO);
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST {ORIGIN}/ HTTP/1.1\r\nHost: api.example\r\nContent-Length: 100\r\n\r\nabc"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    wait_until("submitted upload before cancellation", || {
+        pools
+            .shared
+            .connections
+            .snapshot()
+            .first()
+            .is_some_and(|row| row.up_bytes == 3)
+    })
+    .await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    wait_until("cancelled setup cleanup", || {
+        pools.shared.connections.snapshot().is_empty()
+    })
+    .await;
+    assert_fetch_rows(
+        &pools,
+        TrafficSnapshot {
+            attempts: 1,
+            failures: 1,
+            known_upload_attempts: 1,
+            upload_bytes: 3,
+            send_failures: 1,
+            ..TrafficSnapshot::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_direct_upload_timeout_finalizes_its_prefix_and_row() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        while stream.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+    });
+    let cfg = Config::default();
+    let shared = SharedRuntime::from_config(&cfg);
+    let server = ProxyServer::bind_with_shared(
+        ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout_ms: 1_000,
+            ..cfg.proxy
+        },
+        cfg.relay,
+        None,
+        shared.clone(),
+    )
+    .unwrap();
+    let proxy = server.local_addr();
+    tokio::spawn(server.serve(std::future::pending()));
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(format!("POST http://{upstream}/ HTTP/1.1\r\nHost: {upstream}\r\nContent-Length: 100\r\n\r\nabc").as_bytes()).await.unwrap();
+    assert_eq!(timeout(WAIT, read_head(&mut client)).await.unwrap().0, 504);
+    wait_until("direct upload timeout cleanup", || {
+        shared.connections.snapshot().is_empty()
+    })
+    .await;
+    let expected = TrafficSnapshot {
+        attempts: 1,
+        failures: 1,
+        known_upload_attempts: 1,
+        upload_bytes: 3,
+        send_failures: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(shared.direct.snapshot(), expected);
+    assert_eq!(shared.overall.snapshot(), expected);
+}
+
+#[tokio::test]
+async fn direct_forwarding_counts_body_frames_in_direct_and_overall() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let read = stream.read(&mut buf).await.unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buf[..read]);
+            if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                && request.len() >= end + 4 + 3
+            {
+                assert_eq!(&request[end + 4..], b"abc");
+                break;
+            }
+        }
+        stream.write_all(&chunked_head(200, "OK")).await.unwrap();
+        stream.write_all(&chunk(b"first")).await.unwrap();
+        gate.notified().await;
+        stream.write_all(b"0\r\n\r\n").await.unwrap();
+    });
+    let cfg = Config::default();
+    let shared = SharedRuntime::from_config(&cfg);
+    let server = ProxyServer::bind_with_shared(
+        ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..cfg.proxy
+        },
+        cfg.relay,
+        None,
+        shared.clone(),
+    )
+    .unwrap();
+    let proxy = server.local_addr();
+    tokio::spawn(server.serve(std::future::pending()));
+    let mut client = open_absolute(proxy, "POST", &format!("http://{upstream}/"), "", b"abc").await;
+    assert_eq!(read_head(&mut client).await.0, 200);
+    wait_until("live direct prefix", || {
+        shared
+            .connections
+            .snapshot()
+            .first()
+            .is_some_and(|row| row.down_bytes == 5)
+    })
+    .await;
+    let rows = shared.connections.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target, upstream.to_string());
+    assert_eq!(rows[0].up_bytes, 3);
+    assert_eq!(rows[0].state, "active");
+    assert_eq!(rows[0].pool, None);
+    assert_eq!(rows[0].endpoint, None);
+    release.notify_one();
+    wait_until("direct cleanup", || {
+        shared.connections.snapshot().is_empty()
+    })
+    .await;
+    let expected = TrafficSnapshot {
+        attempts: 1,
+        successes: 1,
+        known_upload_attempts: 1,
+        upload_bytes: 3,
+        download_bytes: 5,
+        complete_download_attempts: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(shared.direct.snapshot(), expected);
+    assert_eq!(shared.overall.snapshot(), expected);
+    assert!(shared.stats.iter().is_empty());
 }
 
 #[tokio::test]
@@ -1409,7 +2222,7 @@ async fn a_partial_response_is_streamed_then_terminated_once() {
         vec![pool("pool_fetch", Strategy::RoundRobin, &[("ep_fetch", 1)])],
         vec![binding("http", &["pool_fetch"], false)],
     );
-    let (proxy, _) = start_fetch_proxy(&cfg).await;
+    let (proxy, pools) = start_fetch_proxy(&cfg).await;
 
     let (status, body) = send_absolute(proxy, "GET", &format!("{origin}/"), "", b"").await;
 
@@ -1417,6 +2230,21 @@ async fn a_partial_response_is_streamed_then_terminated_once() {
     assert_eq!(body, b"first", "the delivered prefix is not replayed");
     assert_eq!(relay.requests(), 1, "exactly one relay dispatch");
     assert_eq!(direct.connections(), 0);
+    wait_until("download error cleanup", || {
+        pools.stats("ep_fetch").unwrap().in_flight() == 0
+    })
+    .await;
+    assert_fetch_rows(
+        &pools,
+        TrafficSnapshot {
+            attempts: 1,
+            successes: 1,
+            known_upload_attempts: 1,
+            download_bytes: 5,
+            download_errors: 1,
+            ..TrafficSnapshot::default()
+        },
+    );
 }
 
 /// Opens an absolute-form request and returns the still-open stream.
@@ -1505,6 +2333,36 @@ async fn a_pre_dispatch_refusal_fails_over_to_an_approved_member() {
     let refused = pools.stats("ep_refused").expect("stats");
     assert_eq!(refused.attempts(), 1, "the refusal was attempted once");
     assert_eq!(refused.in_flight(), 0, "the failed attempt is balanced");
+    wait_until("retry response cleanup", || {
+        pools.stats("ep_fetch").unwrap().in_flight() == 0
+    })
+    .await;
+    let failure = TrafficSnapshot {
+        attempts: 1,
+        failures: 1,
+        known_upload_attempts: 1,
+        send_failures: 1,
+        ..TrafficSnapshot::default()
+    };
+    let success = TrafficSnapshot {
+        attempts: 1,
+        successes: 1,
+        known_upload_attempts: 1,
+        download_bytes: 9,
+        complete_download_attempts: 1,
+        ..TrafficSnapshot::default()
+    };
+    assert_eq!(refused.traffic().snapshot(), failure);
+    assert_eq!(
+        pools.stats("ep_fetch").unwrap().traffic().snapshot(),
+        success
+    );
+    let mut overall = failure;
+    overall.merge(success);
+    assert_eq!(pools.shared.overall.snapshot(), overall);
+    assert_eq!(pools.shared.pool_counters("pool_fetch").snapshot(), overall);
+    assert_eq!(pools.shared.direct.snapshot(), TrafficSnapshot::default());
+    assert!(pools.shared.connections.snapshot().is_empty());
 }
 
 #[tokio::test]
@@ -1599,6 +2457,12 @@ async fn concurrency_one_gates_the_second_request_until_the_first_body_ends() {
         1,
         "the first body still holds the permit"
     );
+    let rows = pools.shared.connections.snapshot();
+    assert_eq!(rows.len(), 2, "one row per dispatch, including permit wait");
+    let waiting = rows.iter().find(|row| row.state == "connecting").unwrap();
+    assert_eq!(waiting.pool, None);
+    assert_eq!(waiting.endpoint, None);
+    assert_eq!((waiting.up_bytes, waiting.down_bytes), (0, 0));
 
     gate.notify_waiters();
     let (status, body) = second.await.expect("second request");
@@ -1904,4 +2768,118 @@ async fn a_relay_generated_error_is_not_replayed() {
     assert_eq!(body, b"bad gateway\n");
     assert_eq!(relay.requests(), 1, "a relay fault is never replayed");
     assert_eq!(direct.connections(), 0);
+}
+
+#[test]
+fn fake_worker_fetch_detail_is_absent_from_buffer_and_formatted_events() {
+    use tracing_subscriber::{Layer as _, filter::LevelFilter, layer::SubscriberExt as _};
+
+    const MARKER: &str = "worker-fetch-detail-marker";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer_output = Arc::clone(&output);
+
+    runtime.block_on(async {
+        let relay = start_relay(|_, mut connection| async move {
+            connection.read_head().await;
+            let _ = connection
+                .write_all(&fixed_response(204, "No Content", b""))
+                .await;
+        })
+        .await;
+        let origin = "https://api.example";
+        let mut endpoint = fetch_endpoint("ep_fetch_marker", &relay, origin);
+        endpoint.max_retries = 0;
+        let cfg = config(
+            vec![endpoint],
+            vec![pool(
+                "pool_fetch_marker",
+                Strategy::RoundRobin,
+                &[("ep_fetch_marker", 1)],
+            )],
+            vec![binding("http", &["pool_fetch_marker"], false)],
+        );
+        let mut pools = fetch_runtime(&cfg);
+        let factory: Arc<FetchClientFactory> =
+            Arc::new(|_, _| Err(TransportError::TargetRejected(MARKER.into())));
+        Arc::get_mut(&mut pools)
+            .expect("runtime is not shared")
+            .set_fetch_client_factory(factory);
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                BufferLayer {
+                    logs: Arc::clone(&pools.shared.logs),
+                }
+                .with_filter(LevelFilter::DEBUG),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(move || CaptureWriter(Arc::clone(&writer_output)))
+                    .with_filter(LevelFilter::DEBUG),
+            );
+        // Thread-wide for the whole block_on, so tokio-spawned proxy tasks
+        // running on this current-thread runtime observe the same dispatcher.
+        let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+
+        let server = ProxyServer::bind_with_options(
+            ProxyConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                ..cfg.proxy.clone()
+            },
+            cfg.relay.clone(),
+            Some(Arc::clone(&pools)),
+        )
+        .expect("proxy binds");
+        let proxy = server.local_addr();
+        tokio::spawn(async move {
+            server
+                .serve(std::future::pending())
+                .await
+                .expect("proxy serves");
+        });
+        wait_until("fake relay health probe", || {
+            pools.health.status("ep_fetch_marker") != HealthStatus::Unknown
+        })
+        .await;
+        pools
+            .health
+            .record_success("ep_fetch_marker", Duration::ZERO);
+
+        let (status, body) =
+            send_absolute(proxy, "GET", &format!("{origin}/v1/messages"), "", b"").await;
+        assert_eq!(status, 502);
+        assert!(
+            !body
+                .windows(MARKER.len())
+                .any(|window| window == MARKER.as_bytes())
+        );
+        let buffer = pools.shared.logs.render_text(None);
+        assert!(
+            buffer.contains("fetch client setup failed"),
+            "the debug event reaches the buffer: {buffer}"
+        );
+        assert!(
+            buffer.contains("ep_fetch_marker"),
+            "the endpoint context reaches the buffer: {buffer}"
+        );
+        assert!(
+            !buffer.contains(MARKER),
+            "the application log buffer omits Worker detail: {buffer}"
+        );
+        let formatted = String::from_utf8(output.lock().expect("capture lock").clone())
+            .expect("formatted logs are UTF-8");
+        assert!(
+            formatted.contains("fetch client setup failed"),
+            "the debug event reaches the formatted output: {formatted}"
+        );
+        assert!(
+            !formatted.contains(MARKER),
+            "the formatted event output omits Worker detail: {formatted}"
+        );
+    });
 }

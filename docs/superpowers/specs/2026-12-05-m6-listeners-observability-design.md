@@ -1,7 +1,7 @@
 # M6 Listeners and Observability Design
 
 Date: 2026-12-05
-Status: draft for approval
+Status: approved (per plan/ledger)
 Milestone: M6
 References: `docs/PLAN.md` sections 4, 5, 6.1, 6.8, 6.10, 7, 9, 10, 12;
 `docs/specs/SRS.md` FR-003, FR-004, FR-065, FR-066, FR-087, FR-100 to FR-103,
@@ -109,8 +109,9 @@ What would make this fail even if it works:
 
 ### 1. Listener topology and protocol detection
 
-`ProxyServer::serve` owns one `TcpListener` on `[proxy] bind`. After accept,
-it peeks the first byte without consuming it (`TcpStream::peek`):
+`ProxyServer::serve` owns one `TcpListener` on `[proxy] bind`. It reserves a
+connection permit before accepting, then a per-client task peeks the first
+byte without consuming it (`TcpStream::peek`):
 
 | First byte | Protocol | Served when |
 | --- | --- | --- |
@@ -118,9 +119,13 @@ it peeks the first byte without consuming it (`TcpStream::peek`):
 | `0x05` (SOCKS version) | SOCKS5 | `socks5 = true` |
 | anything else | HTTP proxy | `http = true` |
 
-- A protocol whose flag is off falls through to the next row; if none
-  matches, the connection is closed with a debug log (no bytes are read from
-  the client, so nothing is misinterpreted).
+- Protocol flags never fall through: a TLS byte with HTTPS disabled or a SOCKS5
+  byte with SOCKS5 disabled closes the connection, even when HTTP is enabled.
+  Other bytes require HTTP enabled. Rejection emits only a safe debug log.
+- Detection and TLS or SOCKS5 negotiation share one `connect_timeout_ms` deadline in the
+  per-client task and observe shutdown. Silent clients count against
+  `max_connections` but cannot block other accepts when capacity remains or
+  delay shutdown. Completed client tasks are reaped as the listener runs.
 - TLS is terminated with `tokio-rustls` (`rustls` ring provider), loading the
   PEM certificate chain and private key from `tls_cert`/`tls_key` once at
   startup. ALPN is not offered, so `http/1.1` is the only protocol inside.
@@ -129,8 +134,9 @@ it peeks the first byte without consuming it (`TcpStream::peek`):
 - `ProxyState` gains a `listener` field (`Http`, `Https`, `Socks5`) whose id is
   used for binding resolution. HTTP and HTTPS share the HTTP handler; SOCKS5
   has its own.
-- The per-listener connection semaphore (`max_connections`) applies to all
-  three; upgraded tunnels remain detached as today (NFR-005).
+- The one shared-bind connection semaphore (`max_connections`) applies across
+  all three protocols, including negotiating clients; upgraded tunnels remain
+  detached and release the listener permit as today (NFR-005).
 - Certificate loading errors fail startup with a message naming the file, not
   its contents.
 
@@ -146,7 +152,7 @@ New module `crates/proxy/src/socks5.rs`:
    close.
 3. Request: only `CONNECT (0x01)` with `ATYP` IPv4, domain or IPv6. BIND and
    UDP ASSOCIATE are answered with reply `0x07` (command not supported); a
-   malformed request with `0x01`.
+   malformed request with `0x01`, unsupported address types with `0x08`.
 4. The target `host:port` goes through the same upstream path as HTTP CONNECT
    (section 3), keyed by the `socks5` listener id.
 5. On success, reply `0x00` with a zero bound address (`0.0.0.0:0`), then hand
@@ -160,23 +166,40 @@ New module `crates/proxy/src/socks5.rs`:
 
 Domain names are passed through as-is (the Worker resolves them and enforces
 its public-only guard); no local resolution is added.
+The domain field is nonempty ASCII alphanumeric/dot/hyphen/underscore, excluding
+controls, whitespace and URI/userinfo delimiters before routing or registration.
+Port zero is invalid. Greeting, auth and request parsing share the detector's
+negotiation deadline and observe shutdown. Password verification runs off the
+async executor; its result is combined with the constant-time username check
+without short-circuiting. Setup retains `open_upstream`'s separate budget.
+Reply writes are bounded and shutdown-aware as well.
 
 ### 3. Shared upstream path
 
 `connect.rs` is refactored around one function that both protocols call:
 
 ```rust
-pub(crate) enum Upstream {
-    Ready(Box<dyn AsyncReadWrite>),
-    Failed(UpstreamFailure),
+pub(crate) struct OpenedUpstream {
+    pub(crate) stream: Box<dyn AsyncReadWrite>,
+    pub(crate) permit: Option<OwnedSemaphorePermit>,
+    pub(crate) traffic: Option<AttemptCounters>,
+    pub(crate) pool: Option<String>,
+    pub(crate) endpoint: Option<String>,
 }
 pub(crate) enum UpstreamFailure { NoPool, NoTunnelEndpoint, Timeout, Error }
+pub(crate) async fn open_upstream(
+    state: &ProxyState, host: &str, port: u16,
+) -> Result<OpenedUpstream, UpstreamFailure>
 ```
 
 It resolves the binding for a listener id, chooses the legacy relay/direct path
 or the pool path, applies the shared CONNECT setup deadline, the per-endpoint
 budget, the retry rules and the attempt cap, and records the existing
-`EndpointStats` attempts/successes/failures. HTTP CONNECT then performs the
+`EndpointStats` attempts/successes/failures through `AttemptCounters`, updating
+the endpoint, route and overall rows together. `OpenedUpstream` owns in-flight
+cleanup and the endpoint permit until dropped; opening cancellation has its own
+guard. Consumers keep it alive through reply/upgrade and copying rather than
+ending its counters separately. HTTP CONNECT then performs the
 upgrade and copies; SOCKS5 replies and copies. Fetch stays a separate path but
 uses the same listener id for resolution.
 
@@ -190,7 +213,8 @@ The TLS acceptor lives next to the listener in `server.rs`. Inside it, the
 same `service_fn(handle)` serves the request. Bindings keyed by `https`
 select pools for both CONNECT and fetch on that listener. The cert and key are
 read once at startup; `Config::validate` already requires both when
-`https = true`.
+`https = true`. Detected SOCKS5 clients use the separate RFC 1928/1929 listener
+in section 2, without passing through HTTP or TLS.
 
 ### 5. Connection registry and live byte counting
 
@@ -248,10 +272,11 @@ send_failures, cancelled_downloads, download_errors
 - Counters move per attempt, and aggregate rows move at the same points as
   the endpoint row, so the main arithmetic is visible: overall = direct + the
   sum of every pool subtotal (each attempt is routed through exactly one pool
-  or the legacy path). Endpoint rows are a separate cut: one endpoint can be a
-  member of several pools, so endpoint rows do not necessarily sum to a pool
-  subtotal. One dispatch that fails on A and succeeds on B is 2 attempts,
-  1 failure, 1 success, and only B's bytes.
+  or the legacy path). This equality holds after writers quiesce; concurrent
+  snapshots are not synchronized across counters or rows. Endpoint rows are a
+  separate cut: one endpoint can be a member of several pools, so endpoint rows
+  do not necessarily sum to a pool subtotal. One dispatch that fails on A and
+  succeeds on B is 2 attempts, 1 failure, 1 success, and only B's bytes.
 - Tunnel attempts contribute attempts, success/failure, upload and download
   bytes (added once at close from the live counters).
 - Fetch attempts additionally contribute the body-aware columns:
@@ -269,8 +294,9 @@ send_failures, cancelled_downloads, download_errors
   the shared runtime. Per-route totals are updated at dispatch end; the
   connections table is the live view.
 - `GET /api/overview` gains `routes: Vec<TrafficRow>`: overall, each pool
-  subtotal, direct, each endpoint by id (with `removed: true` and no name when
-  it is no longer configured). The existing `totals` and `endpoints` fields
+  subtotal, direct, each endpoint by id (with `kind: "removed"` and a
+  `Removed <id>` label when no longer configured). Removed pools keep their
+  subtotal and use a `Pool <id>` label. The existing `totals` and `endpoints` fields
   stay.
 - The pools page card renders PLAN 6.1.2's columns for those rows, a Refresh
   button with a busy state, and the shared error state. No timer (6.1.4).
@@ -379,9 +405,10 @@ These are my calls, marked so they can be checked while reading:
    released like the HTTP CONNECT upgrade.
 3. The connections table lives on the pools page; the logs tab lives in
    endpoint detail, per UI-UX-SPEC.
-4. Counters move per attempt, so overall = pool subtotals + direct and each
-   pool subtotal = its endpoint rows. Per-route totals update when a dispatch
-   ends; the connections table (one row per dispatch) is the live byte view.
+4. Counters move per attempt, so overall = pool subtotals + direct after
+   writers quiesce. Endpoint totals are a separate cut shared across pools.
+   Per-route byte totals update when a dispatch ends; the connections table
+   (one row per dispatch) is the live byte view.
 5. The log buffer is a tracing layer filtered at DEBUG independently of
    `RUST_LOG`; the API applies the level filter.
 6. Capacities: 1000 log entries (4096-byte messages) and 4096 connection rows.

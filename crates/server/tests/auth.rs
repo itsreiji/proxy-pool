@@ -191,6 +191,39 @@ async fn login_sets_httponly_samesite_cookie() {
 }
 
 #[tokio::test]
+async fn startup_login_issues_positive_cookie_lifetimes_at_both_ttl_boundaries() {
+    for ttl in [1, 10_080] {
+        let mut config = auth_config();
+        config.web.jwt_ttl_minutes = ttl;
+        let (_dir, client) = Client::new(config);
+        let response = client.send(login_request(USERNAME, &password())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("a session cookie")
+            .to_str()
+            .expect("an ASCII cookie");
+        let age = if ttl == 1 { 60 } else { 604_800 };
+        assert!(
+            cookie.contains(&format!("Max-Age={age}")),
+            "positive cookie lifetime"
+        );
+        let token = cookie
+            .split(';')
+            .next()
+            .and_then(|pair| pair.strip_prefix("pp_session="))
+            .expect("the token cookie pair");
+        let claims = client.state.auth.verify(token).expect("the token verifies");
+        assert!(
+            claims.exp > claims.iat,
+            "the session expires after issue time"
+        );
+    }
+}
+
+#[tokio::test]
 async fn wrong_password_is_401_without_detail() {
     let (_dir, client) = Client::authed();
 

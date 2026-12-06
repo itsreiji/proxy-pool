@@ -1,6 +1,6 @@
 # Operations runbook
 
-Day-2 operations for the person running proxy-pool. Today (M1-M5) it is an HTTP proxy with an optional Cloudflare WS tunnel, a pool of relay endpoints, an explicit HTTPS fetch relay (provider egress disabled), a mock-tested `deploy vercel` command and a local web console. SOCKS5 and HTTPS listeners (M6) and traffic inspection (M6) are Planned where noted.
+Day-2 operations for the person running proxy-pool. Through M6 it implements HTTP/HTTPS/SOCKS5 on one bind, optional Cloudflare WS tunnels, relay pools, local traffic/connections/log inspection, diagnostic route tests and restart-only settings edits. Explicit HTTPS fetch remains provider-gated. `deploy vercel` and browser behavior have local automated evidence, not real-provider/deployment/live-client approval (`../verification.md`).
 
 ## Start, stop, restart
 
@@ -8,7 +8,7 @@ Foreground:
 
 ```sh
 proxy-pool init                 # first run only
-proxy-pool run                  # starts the HTTP proxy listener
+proxy-pool run                  # starts enabled proxy protocols and the web console
 RUST_LOG=debug proxy-pool run   # verbose
 ```
 
@@ -36,7 +36,7 @@ Read it as: the config parsed; which listeners the config enables; how many pool
 
 - The three pool counts come from `[[endpoints]]`, `[[pools]]` and `[[bindings]]`. `pools: 0` disables the pool path, so CONNECT uses `[relay]` or direct TCP. With pools configured, a missing or unusable binding fails closed with 502 `no usable pool for this client` unless the binding sets `allow_legacy_fallback`, which routes to `[relay]` or direct. `pool endpoints: 0` can coexist with `pools: 1`: the pool exists but has no members.
 - `web bind` is the console address. `run` serves the web console there unless `--no-web` is given.
-- `https` and `socks5` lines appear when enabled in config, but `run` starts only the HTTP listener; those listeners are Planned (M6).
+- `http`, `https` and `socks5` lines name the same bind. `run` serves each enabled protocol there. The flags do not create separate ports and a disabled protocol never falls through to HTTP.
 - A `proxy-pool status` command is listed in `docs/PLAN.md` but is not implemented.
 
 ## Deploying a Vercel fetch endpoint (M4)
@@ -70,22 +70,72 @@ RUST_LOG=proxy_pool_proxy=debug,proxy_pool_transport=debug proxy-pool run
 
 - `info`: startup (`proxy listening on ...`) and shutdown (`shutdown complete`).
 - `debug`: per-CONNECT lines (`CONNECT`, transport `direct`, `relay` or `tunnel`, pool and endpoint ids, byte counts on close), health probe results, upstream failures, auth and handshake details.
-- Secrets are redacted by construction: the relay token and password never appear in logs or errors; the config `Debug` output prints `<redacted>`.
+- Application call sites must not emit secrets; config `Debug` output redacts them. The console buffer additionally masks sensitive field names and exact registered secrets of at least eight bytes, before truncation. Registration also re-masks retained entries; the registry is bounded to 512 values / 256 KiB in least-recently-registered order with the current config's values pinned (the caps win if the active set alone exceeds them), and a value evicted at a cap is re-redacted out of the ring before retirement. This is not a promise that the standard stderr formatter redacts all dependency output, especially with `RUST_LOG=trace`. Avoid indiscriminate TRACE logging with real credentials and review stderr before sharing it.
 - The `--log-level` flag in the spec is not implemented; use `RUST_LOG`. JSON log output is Planned (`docs/PLAN.md` section 10).
+- Endpoint detail's Logs tab is explicitly process-wide, not endpoint-filtered. Its buffer captures DEBUG and higher independently of stderr `RUST_LOG`, retaining 1000 entries with messages capped at 4096 bytes. Log targets have no absolute byte cap; the secret-registration set is bounded as described above. A Trace filter cannot recover events the production buffer did not capture.
+- Minimum-level filter and Refresh/Retry read a newest-first snapshot (default 200). Download logs returns all retained matching entries oldest-first as `logs.txt`; it can differ from the displayed 200 rows. No streaming or refresh timer is implied. Restart loses the buffer.
+- `/api/logs`, `/api/logs/download` and `/api/connections` use the existing session cookie, not bearer tokens or secret query parameters. Same-origin checks protect mutations; loopback-only unauthenticated mode is unchanged. Never put credentials in URLs, copied logs or incident reports.
 
 ## Rotating credentials
 
 Back up the config first: it holds the hashes and relay secrets, and there is no reveal command.
 
-Proxy credentials (Basic auth on the proxy listener):
+Proxy credentials (HTTP/HTTPS Basic or SOCKS5 RFC 1929):
 
-- There is no rotation command today and the console's listeners and credentials page is read-only (M5). The supported path today is `proxy-pool init --force` (regenerates the whole file, including new proxy and web credentials and JWT secret) followed by re-adding relay settings, or editing `[proxy] password_hash` with a hash you generate with the project's `hash_password` (no CLI helper exists yet).
+- Open Listeners and credentials, edit the proxy username and/or enter a new password, then Save proxy settings. Blank password keeps the stored hash; the new value is hashed and never returned. There is no standalone CLI rotation command. Do not use `init --force` for ordinary rotation: it regenerates the whole file.
 - Update magpie (or any client) with the new proxy user and password at the same time.
 - Restart afterwards.
 
-Web credentials (`[web] password_hash`, `jwt_secret`): rotate them by editing the config and restarting. Rotating `jwt_secret` invalidates every issued JWT.
+Web credentials: use the separate web form and Save web settings. Every saved
+change, including username/password, bind and JWT TTL, waits for restart. The
+current session and running login credentials do not hot-reload. Both forms
+show the restart consequence; a successful save's restart notice survives
+in-app navigation (Task 16 FIX1), but not browser termination or an ambiguous
+network outcome after a possible commit. Remounting reads authoritative saved
+settings with blank password/TLS inputs. The JWT secret is not editable through
+these forms/API routes; editing it in the protected config and restarting
+invalidates existing JWTs. Keep it in backups and never paste it into a report.
 
-Relay credentials:
+## Listener and TLS settings
+
+The proxy form edits bind, HTTP/HTTPS/SOCKS5 flags, username/password, TLS
+certificate/key paths, connect timeout and connection limit (1..=1,000,000). The
+web form edits its own bind, credentials and session TTL (1..=10,080 minutes). Saves validate schema 1 and atomically
+persist before publishing; validation/save failure leaves disk and memory
+unchanged. Only the submitting form is busy, and failed requests retain its
+draft for explicit retry. Neither form restarts the daemon.
+
+Enable HTTPS only with both PEM certificate and private-key paths. Saved/not-saved
+hints report presence, not paths or successful file loading: blank keeps a saved
+path, explicit Clear saved path clears it, typed text replaces it. Files are
+read once at startup, not during PATCH. Run `check` for config validation, then
+restart; a missing/unreadable/invalid pair fails startup with path-only
+diagnostics, not file contents. Clients must trust the configured proxy
+certificate; no ALPN or HTTP/2 proxy support is offered. Target TLS inside
+CONNECT remains opaque. SOCKS5 supports CONNECT only, not BIND or UDP ASSOCIATE.
+
+A public bind requires credentials but credentials do not encrypt HTTP Basic
+or SOCKS5 auth. Keep defaults on loopback. If exposing the proxy, use the HTTPS
+listener with a client-trusted certificate and disable plaintext HTTP/SOCKS5
+on that bind unless they are carried over a separately protected network or
+tunnel. Merely enabling HTTPS does not encrypt the other enabled protocols.
+The web server has no native TLS listener. Conventional HTTPS reverse proxying
+to origin-form HTTP backend requests is not currently compatible with its
+same-origin guard: the backend infers HTTP, so the browser's HTTPS Origin
+causes login and state-changing requests to fail with 403, even if Host is
+preserved. Forwarded scheme headers are not consulted. Do not bypass the CSRF
+check or strip/rewrite Origin or Referer to work around this restriction.
+
+For remote access, keep the web bind on loopback and use an encrypted
+port-forwarding tunnel, opening `http://127.0.0.1:8787` in the local browser.
+This protects the off-host transport while preserving the loopback HTTP
+browser origin and matching backend scheme, host and port. It is distinct
+from serving the console at an HTTPS browser origin through a TLS terminator.
+Restrict tunnel access and use separate web credentials. Proxy-auth failure
+rate limiting is not implemented; web-login failure limiting is. This is
+operating guidance, not a tested tunnel deployment or deployment audit.
+
+## Relay credential rotation
 
 1. Generate a new token or password.
 2. Stop the proxy first; the client sends one credential form (token or Basic), so requests fail during the change window.
@@ -178,9 +228,46 @@ Symptom: `run` refuses `--bind 0.0.0.0:...` without a password. Set a proxy pass
 
 ## Traffic inspection
 
-Shipped (M5): the traffic card in the web UI, with overall totals plus per-endpoint attempts, successes, failures, in-flight and latency. Pool subtotals, byte columns and removed-endpoint rows are Planned (M6).
+The pools page traffic card shows overall, pool subtotals, direct, endpoints and
+retained removed endpoints, with payload upload/download, attempts, known-upload
+and complete-download coverage, send failures, cancellations and download errors.
+Bytes are actual submitted/read data frames, including unknown-length bodies,
+not headers, trailers, listener/Worker handshakes or probes. Values are since
+start and reset on restart; daily persistence is still open. Per-route payload
+totals finalize at dispatch end; active bytes are in the connections view.
 
-Planned (M6): active connections (client, target, pool, endpoint, bytes, duration) and a filterable, redacted log view with text download. Today use `RUST_LOG=debug` and the CONNECT and tunnel-close lines.
+After writers quiesce, overall = direct + all pool subtotals. Live snapshots
+can differ transiently across rows/columns. Endpoint rows are an independent cut
+because an endpoint can be shared across pools, not a decomposition of any one
+pool subtotal. Legacy overview totals exclude direct traffic; the card uses the
+new route rows. Used runtime counters survive removal; newly added never-used
+ids need not remain after removal.
+
+Refresh traffic and Refresh connections are independent manual requests with
+busy/error/Retry states; page actions also invalidate their snapshots, but
+there is no timer. Connections list client, listener, target, selected pool and
+endpoint ids, dispatch state, live bytes and duration. The registry holds at
+most 4096 rows; excess connections continue and count traffic without a row.
+Rows disappear when their dispatch owners finish/drop. One connection admission
+cap is shared by all protocols; detached tunnels release it after handoff,
+while endpoint concurrency limits remain held for their lifetime.
+
+## Diagnostic route test
+
+Endpoint Overview offers Test route only for tunnel-capable endpoints. Enter
+`host:port` or `[IPv6]:port` (default `example.com:443`). The server accepts
+separate strict host/port fields, rejects URL/userinfo/path/query/control input
+and forbidden local/private/metadata literals/names before dialing. Explicit
+tests may use disabled/dead tunnel endpoints; that does not enable them.
+The test opens/closes one tunnel within the endpoint setup deadline, sends no
+application payload, and reports safe ok/latency/error, never raw provider text.
+It does not update traffic, health, latency/EWMA, in-flight or connection rows.
+It is not an HTTPS response test or real-client/provider acceptance.
+
+The server does not resolve names. The tunnel Worker's host-string guard still
+has its documented DNS-rebinding limitation; M6 does not add resolved-address
+pinning or claim a new DNS safety boundary. Private/loopback numeric aliases
+are refused, while allowed documentation ranges are not proof of routability.
 
 ## Backup
 

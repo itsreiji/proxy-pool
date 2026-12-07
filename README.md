@@ -14,7 +14,7 @@ are in [docs/verification.md](docs/verification.md), not live provider/client ap
 Production fetch egress stays disabled until a provider connector passes the
 connection-time safety gate. M7 packaging is planned. The legacy body deadline
 remains partial/planned, proxy-auth rate limiting partial, and JSON logs planned;
-daily traffic persistence is open. Cloudflare deploy UI, bulk/sort UI controls, file picker
+daily traffic persistence is open. M6.5 adds Cloudflare deploy (CLI, API, UI); bulk/sort UI controls, file picker
 and exact 960/640px layouts remain unimplemented (`docs/specs/SRS.md`,
 `docs/specs/UI-UX-SPEC.md`).
 

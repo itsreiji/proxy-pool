@@ -70,8 +70,9 @@ Remaining deviations from the target spec after M6:
 - The API is plain JSON REST under `/api`, not Dioxus server functions; the
   UI uses `gloo-net` (see `docs/specs/API-SPEC.md` section 4).
 - Export uses a read-only textarea; import accepts pasted TOML, not a file picker.
-- The Cloudflare deploy dialog is deferred until a Cloudflare deploy client
-  exists; the Vercel deploy dialog and manual endpoint dialog are shipped.
+- The Deploy relay dialog asks the provider first: Cloudflare (tunnel or fetch
+  relay) or Vercel (fetch only). Both are shipped with the manual endpoint
+  dialog.
 - Bulk selection and sort controls are not in the UI (the server endpoints
   exist); filters are search plus enabled.
 - The shipped CSS has one 600px breakpoint, horizontally scrollable tables
@@ -180,14 +181,15 @@ Our version of the magpie menu (PLAN 6.3.2): Cloudflare, Vercel, Existing,
 Pool group, Manual endpoint. A saved-proxy entry does not exist here because
 the listener is the local proxy.
 
-M5 ships Vercel deploy, manual endpoint create/edit, pool create/edit and
-binding edit. The Cloudflare tile is deferred with the rest of its dialog
-until a Cloudflare deploy client exists.
+M5 shipped Vercel deploy; M6.5 adds Cloudflare deploy (tunnel and fetch relay),
+with manual endpoint create/edit, pool create/edit and binding edit unchanged.
 
 ### Dialogs
 
-- Deploy Cloudflare (PLAN 6.4): deferred beyond M6; no Cloudflare deploy client
-  exists. The dialog is not rendered, so there is no dead control.
+- Deploy Cloudflare (PLAN 6.4): account ID, Worker name, relay type (tunnel or
+  fetch), fetch-only approved origins, optional endpoint name and API token. The
+  token is used once and never stored; the result names the endpoint id, name,
+  URL and whether it was updated.
 - Deploy Vercel (PLAN 6.5): project name, approved origins and access token.
   The token is used once and never stored, an existing project is reused, and
   the resulting row carries the fetch-only badge. The dialog renders a

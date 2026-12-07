@@ -35,12 +35,25 @@ pub fn app(state: AppState) -> Router {
     build_app(state, api::deploy::router(), api::route_test::router())
 }
 
-/// [`app`] with an injected Vercel deploy backend, so tests exercise the deploy
-/// route end to end without a provider.
+/// [`app`] with an injected Vercel deploy backend, so tests exercise the Vercel
+/// deploy route end to end without a provider.
 pub fn app_with_deploy<V: api::deploy::VercelDeployer>(state: AppState, deploy: V) -> Router {
     build_app(
         state,
-        api::deploy::router_with(deploy),
+        api::deploy::router_with(deploy, api::deploy::ProductionCloudflareDeploy),
+        api::route_test::router(),
+    )
+}
+
+/// [`app`] with an injected Cloudflare deploy backend, so tests exercise the
+/// Cloudflare deploy route end to end without a provider.
+pub fn app_with_cloudflare_deploy<C: api::deploy::CloudflareDeployer>(
+    state: AppState,
+    deploy: C,
+) -> Router {
+    build_app(
+        state,
+        api::deploy::router_with(api::deploy::ProductionVercelDeploy, deploy),
         api::route_test::router(),
     )
 }

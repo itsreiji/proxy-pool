@@ -308,6 +308,7 @@ bound pool, an admission-anchored deadline and no replay after dispatch.
 | `proxy-pool run` | `--config <path>`, `--bind <addr>`, `--no-web` | Loads and validates config, overrides the proxy bind, starts the proxy and the web console on `[web].bind` (unless `--no-web`), serves until Ctrl-C, drains both for up to 5 seconds |
 | `proxy-pool check` | `--config <path>` | Loads and validates config, prints a summary; it does not test endpoints today |
 | `proxy-pool deploy vercel` | `--config <path>`, `--project <name>`, `--origin <https-origin>` (repeatable), `--endpoint-name <name>`, `--token-stdin` | Packages and deploys the Vercel fetch adapter, verifies deployment identity and health, then registers a fetch-only local endpoint |
+| `proxy-pool deploy cf` | `--config <path>`, `--account <id>`, `--worker <name>`, `--kind tunnel\|fetch`, `--origin <https-origin>` (repeatable, fetch only), `--endpoint-name <name>`, `--token-stdin` | Uploads the Cloudflare Worker module bundle (WS tunnel or fetch relay), resolves the workers.dev endpoint, verifies an authenticated health 204, then registers a tunnel or fetch endpoint |
 
 `--config` defaults to the config path in section "Config store" of
 `docs/specs/DDD.md`. A missing file on `run` reports
@@ -339,7 +340,6 @@ Logging uses `RUST_LOG` through `EnvFilter`, default `info`.
 
 | Command | Purpose |
 | --- | --- |
-| `proxy-pool deploy cf` | Deploy a Cloudflare Worker |
 | `proxy-pool pool list\|add\|remove\|test` | Manage and test pools |
 | `proxy-pool status` | Endpoint health summary |
 | `proxy-pool import <file>` | Import endpoints and pools |
@@ -405,6 +405,7 @@ client-side rendering has no SSR benefit, and REST is testable with
 | `GET /api/export` | Config as TOML; secrets only when explicitly confirmed |
 | `POST /api/import` | Merge endpoints, pools and bindings from TOML |
 | `POST /api/deploy/vercel` | Deploy the Vercel fetch relay and register the endpoint |
+| `POST /api/deploy/cloudflare` | Deploy a Cloudflare tunnel or fetch relay and register the endpoint |
 | `GET /healthz` | Unauthenticated liveness |
 
 Connections, logs and log downloads use the same session guard as the other
@@ -602,6 +603,6 @@ credential, request URL with query, or raw provider error in the message.
   (see `docs/specs/SRS.md` FR-066 and FR-100), with manual refresh, no timer.
 - Local implementation and automated fixtures do not approve a real provider,
   deployment or live magpie client. Provider fetch egress remains disabled;
-  Cloudflare deployment UI, proxy-auth rate limiting, JSON logs, the legacy
-  body deadline and daily persistence remain deferred/partial/open as recorded
-  in the SRS and verification document.
+  proxy-auth rate limiting, JSON logs, the legacy body deadline and daily
+  persistence remain deferred/partial/open as recorded in the SRS and
+  verification document.

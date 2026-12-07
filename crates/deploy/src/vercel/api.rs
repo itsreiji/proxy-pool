@@ -154,7 +154,15 @@ impl<T: Transport> VercelApi<T> {
     ) -> Result<(u16, Vec<u8>), DeployError> {
         let response = self
             .transport
-            .execute(&self.token, ProviderRequest { method, path, body })
+            .execute(
+                &self.token,
+                ProviderRequest {
+                    method,
+                    path,
+                    body,
+                    content_type: None,
+                },
+            )
             .await?;
         Ok((response.status, response.body))
     }

@@ -384,3 +384,156 @@ fn run_rejects_public_bind_override_without_credentials() {
         "the proxy started despite the unauthenticated public bind"
     );
 }
+
+const CF_ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn deploy_cf_help_lists_flags_and_no_token_argument() {
+    let output = proxy_pool()
+        .args(["deploy", "cf", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "help failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--account",
+        "--worker",
+        "--kind",
+        "--origin",
+        "--endpoint-name",
+        "--config",
+        "--token-stdin",
+    ] {
+        assert!(stdout.contains(flag), "missing {flag} in: {stdout}");
+    }
+    assert!(
+        !stdout.contains("--token <"),
+        "the provider token must not be accepted on argv: {stdout}"
+    );
+}
+
+#[test]
+fn deploy_cf_rejects_a_tunnel_origin_before_reading_a_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let output = proxy_pool()
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .stdin(Stdio::null())
+        .args(["deploy", "cf", "--config"])
+        .arg(&path)
+        .args(["--account", CF_ACCOUNT, "--worker", "relay"])
+        .args(["--origin", "https://api.example"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("origin") || stderr.contains("https"),
+        "stderr does not report the origin: {stderr}"
+    );
+    assert!(
+        !stderr.contains("token"),
+        "origin validation must happen before token input: {stderr}"
+    );
+}
+
+#[test]
+fn deploy_cf_fetch_requires_an_origin_before_reading_a_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let output = proxy_pool()
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .stdin(Stdio::null())
+        .args(["deploy", "cf", "--config"])
+        .arg(&path)
+        .args([
+            "--account",
+            CF_ACCOUNT,
+            "--worker",
+            "relay",
+            "--kind",
+            "fetch",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("origin") || stderr.contains("https"),
+        "stderr does not report the missing origin: {stderr}"
+    );
+    assert!(
+        !stderr.contains("token"),
+        "origin validation must happen before token input: {stderr}"
+    );
+}
+
+#[test]
+fn deploy_cf_without_a_provider_token_fails_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let output = proxy_pool()
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .stdin(Stdio::null())
+        .args(["deploy", "cf", "--config"])
+        .arg(&path)
+        .args(["--account", CF_ACCOUNT, "--worker", "relay"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("CLOUDFLARE_API_TOKEN") || stderr.contains("API token"),
+        "stderr does not explain the missing token: {stderr}"
+    );
+}
+
+#[test]
+fn deploy_cf_reads_the_token_from_stdin_without_echoing_it() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.toml");
+    let token = "synthetic-cloudflare-provider-token-value";
+
+    let mut child = proxy_pool()
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(["deploy", "cf", "--config"])
+        .arg(&path)
+        .args(["--account", CF_ACCOUNT, "--worker", "relay"])
+        .arg("--token-stdin")
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{token}\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(token) && !stderr.contains(token),
+        "the provider token must never be printed"
+    );
+    assert!(
+        stderr.contains("cannot load local config") || stderr.contains("cannot read"),
+        "the run stops at the missing config before any provider call: {stderr}"
+    );
+}

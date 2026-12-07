@@ -849,7 +849,10 @@ async fn registration_refuses_to_overwrite_a_non_vercel_endpoint() {
     let error = register_endpoint(
         &path,
         &EndpointRegistration {
-            project: "demo".into(),
+            kind: EndpointKind::Vercel,
+            capability: Capability::Fetch,
+            name_prefix: proxy_pool_deploy::registration::VERCEL_NAME_PREFIX,
+            deployment: "demo".into(),
             endpoint_name: None,
             endpoint_url: "https://demo-abc.vercel.app".into(),
             relay_token: RELAY_TOKEN.into(),

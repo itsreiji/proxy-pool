@@ -1,5 +1,5 @@
-//! `POST /api/deploy/vercel`: deploy the fetch relay, verify it, and register
-//! the resulting fetch-only endpoint.
+//! `POST /api/deploy/vercel` and `POST /api/deploy/cloudflare`: deploy a
+//! relay, verify it, and register the resulting endpoint.
 //!
 //! The provider token is used once for this request and never stored in the
 //! config or returned in a response. The deploy library registers into a
@@ -15,12 +15,18 @@ use std::{
 
 use axum::{Json, Router, extract::State, routing::post};
 use proxy_pool_core::{
-    api::{DeployVercelRequest, DeployVercelResponse},
-    config::{Capability, Config, EndpointKind},
+    api::{DeployCloudflareRequest, DeployVercelRequest, DeployVercelResponse},
+    config::{Capability, Config, EndpointConfig, EndpointKind},
 };
 use proxy_pool_deploy::{
-    DeployError, DeployReport, DeployRequest, RelayHealthProbe, Secret, VercelApi, deploy_vercel,
-    registration::default_endpoint_name, vercel::transport::HttpsTransport,
+    DeployError, DeployReport, DeployRequest, RelayHealthProbe, Secret, VercelApi,
+    cloudflare::{
+        CloudflareApi, CloudflareRequest, RelayKind, deploy_cloudflare,
+        transport::HttpsTransport as CloudflareHttpsTransport,
+    },
+    deploy_vercel,
+    registration::{CLOUDFLARE_NAME_PREFIX, VERCEL_NAME_PREFIX, default_endpoint_name},
+    vercel::transport::HttpsTransport,
 };
 use tempfile::TempDir;
 
@@ -48,19 +54,40 @@ pub trait VercelDeployer: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<DeployReport, DeployError>> + Send;
 }
 
-/// The production backend: the HTTPS provider transport and the transport
-/// crate's authenticated health probe.
-#[derive(Clone, Copy)]
-struct ProductionDeploy;
+/// Runs one Cloudflare deployment against a config copy.
+///
+/// The trait mirrors [`VercelDeployer`]: production talks to the real provider
+/// over HTTPS, tests substitute a recording provider and health probe, and the
+/// route only depends on this injection point.
+pub trait CloudflareDeployer: Clone + Send + Sync + 'static {
+    /// The future is `Send` so the route handler stays `Send`.
+    fn deploy(
+        &self,
+        config_path: &Path,
+        request: &CloudflareRequest,
+        token: Secret,
+    ) -> impl Future<Output = Result<DeployReport, DeployError>> + Send;
+}
 
-impl VercelDeployer for ProductionDeploy {
+/// The production Vercel backend: the HTTPS provider transport and the
+/// transport crate's authenticated health probe.
+#[derive(Clone, Copy)]
+pub(crate) struct ProductionVercelDeploy;
+
+impl VercelDeployer for ProductionVercelDeploy {
     async fn deploy(
         &self,
         config_path: &Path,
         request: &DeployRequest,
         token: Secret,
     ) -> Result<DeployReport, DeployError> {
-        let mut provider = VercelApi::new(HttpsTransport::new(PROVIDER_TIMEOUT), token);
+        let mut provider = VercelApi::new(
+            HttpsTransport::new(
+                proxy_pool_deploy::vercel::transport::API_HOST,
+                PROVIDER_TIMEOUT,
+            ),
+            token,
+        );
         let mut health = RelayHealthProbe {
             timeout: HEALTH_TIMEOUT,
         };
@@ -68,21 +95,55 @@ impl VercelDeployer for ProductionDeploy {
     }
 }
 
-/// The deploy routes with the production backend.
-pub(crate) fn router() -> Router<AppState> {
-    router_with(ProductionDeploy)
+/// The production Cloudflare backend: the fixed-host HTTPS transport and the
+/// same authenticated health probe.
+#[derive(Clone, Copy)]
+pub(crate) struct ProductionCloudflareDeploy;
+
+impl CloudflareDeployer for ProductionCloudflareDeploy {
+    async fn deploy(
+        &self,
+        config_path: &Path,
+        request: &CloudflareRequest,
+        token: Secret,
+    ) -> Result<DeployReport, DeployError> {
+        let mut provider =
+            CloudflareApi::new(CloudflareHttpsTransport::new(PROVIDER_TIMEOUT), token);
+        let mut health = RelayHealthProbe {
+            timeout: HEALTH_TIMEOUT,
+        };
+        deploy_cloudflare(&mut provider, &mut health, config_path, request).await
+    }
 }
 
-pub(crate) fn router_with<V: VercelDeployer>(deployer: V) -> Router<AppState> {
-    Router::new().route(
-        "/api/deploy/vercel",
-        post(
-            move |state: State<AppState>, body: ApiJson<DeployVercelRequest>| {
-                let deployer = deployer.clone();
-                async move { handle(state, deployer, body).await }
-            },
-        ),
-    )
+/// The deploy routes with the production backends.
+pub(crate) fn router() -> Router<AppState> {
+    router_with(ProductionVercelDeploy, ProductionCloudflareDeploy)
+}
+
+pub(crate) fn router_with<V: VercelDeployer, C: CloudflareDeployer>(
+    vercel: V,
+    cloudflare: C,
+) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/deploy/vercel",
+            post(
+                move |state: State<AppState>, body: ApiJson<DeployVercelRequest>| {
+                    let deployer = vercel.clone();
+                    async move { handle(state, deployer, body).await }
+                },
+            ),
+        )
+        .route(
+            "/api/deploy/cloudflare",
+            post(
+                move |state: State<AppState>, body: ApiJson<DeployCloudflareRequest>| {
+                    let deployer = cloudflare.clone();
+                    async move { handle_cloudflare(state, deployer, body).await }
+                },
+            ),
+        )
 }
 
 async fn handle<V: VercelDeployer>(
@@ -121,24 +182,112 @@ async fn handle<V: VercelDeployer>(
     // scratch copy; the final registration below is applied under the store
     // lock, so the live config is never lost. Accepted for a single-operator
     // console.
-    let scratch = ScratchConfig::new(&state.store().snapshot(), &request)?;
+    let name = request
+        .endpoint_name
+        .clone()
+        .unwrap_or_else(|| default_endpoint_name(VERCEL_NAME_PREFIX, &request.project));
+    let scratch = ScratchConfig::new(&state.store().snapshot(), &name)?;
     let report = deployer
         .deploy(scratch.path(), &request, Secret::new(token))
         .await
         .map_err(deploy_error)?;
 
-    let registered = Config::load(scratch.path())
-        .map_err(|_| ApiError::internal("the deployment registration is not readable"))?
-        .endpoints
-        .into_iter()
-        .find(|endpoint| endpoint.id == report.endpoint_id)
-        .ok_or_else(|| ApiError::internal("the deployment registration is missing"))?;
+    let registered = registered_endpoint(&scratch, &report.endpoint_id)?;
     if registered.kind != EndpointKind::Vercel || registered.capabilities != vec![Capability::Fetch]
     {
         return Err(ApiError::internal(
             "the deployment registration is not a fetch-only Vercel endpoint",
         ));
     }
+
+    Ok(Json(apply_registration(&state, registered).await?))
+}
+
+async fn handle_cloudflare<C: CloudflareDeployer>(
+    State(state): State<AppState>,
+    deployer: C,
+    ApiJson(body): ApiJson<DeployCloudflareRequest>,
+) -> Result<Json<DeployVercelResponse>, ApiError> {
+    let DeployCloudflareRequest {
+        account_id,
+        worker_name,
+        kind,
+        origins,
+        endpoint_name,
+        token,
+    } = body;
+    // The CLI trims a pasted token too; the trimmed value is what is used.
+    let token = token.trim().to_owned();
+    if token.is_empty() {
+        return Err(ApiError::bad_request("a provider token is required"));
+    }
+    if endpoint_name
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty())
+    {
+        return Err(ApiError::bad_request("the endpoint name must not be blank"));
+    }
+    let kind = match kind.as_str() {
+        "tunnel" => RelayKind::Tunnel,
+        "fetch" => RelayKind::Fetch,
+        _ => {
+            return Err(ApiError::bad_request(
+                "the relay kind must be tunnel or fetch",
+            ));
+        }
+    };
+    let request = CloudflareRequest {
+        account_id,
+        worker_name,
+        kind,
+        origins,
+        endpoint_name,
+        relay_token: CloudflareRequest::new_relay_token(),
+        readiness_timeout: READINESS_TIMEOUT,
+        poll_interval: POLL_INTERVAL,
+    };
+
+    // Same snapshot-and-apply contract as the Vercel route.
+    let name = request
+        .endpoint_name
+        .clone()
+        .unwrap_or_else(|| default_endpoint_name(CLOUDFLARE_NAME_PREFIX, &request.worker_name));
+    let scratch = ScratchConfig::new(&state.store().snapshot(), &name)?;
+    let report = deployer
+        .deploy(scratch.path(), &request, Secret::new(token))
+        .await
+        .map_err(deploy_error)?;
+
+    let registered = registered_endpoint(&scratch, &report.endpoint_id)?;
+    if registered.kind != EndpointKind::Cloudflare
+        || registered.capabilities != vec![kind.capability()]
+    {
+        return Err(ApiError::internal(
+            "the deployment registration is not a Cloudflare endpoint with the requested capability",
+        ));
+    }
+
+    Ok(Json(apply_registration(&state, registered).await?))
+}
+
+/// Reloads the endpoint the deploy library registered in the scratch config.
+fn registered_endpoint(
+    scratch: &ScratchConfig,
+    endpoint_id: &str,
+) -> Result<EndpointConfig, ApiError> {
+    Config::load(scratch.path())
+        .map_err(|_| ApiError::internal("the deployment registration is not readable"))?
+        .endpoints
+        .into_iter()
+        .find(|endpoint| endpoint.id == endpoint_id)
+        .ok_or_else(|| ApiError::internal("the deployment registration is missing"))
+}
+
+/// Applies a verified registration to the running config under the store lock.
+async fn apply_registration(
+    state: &AppState,
+    registered: EndpointConfig,
+) -> Result<DeployVercelResponse, ApiError> {
     let endpoint_id = registered.id.clone();
     let endpoint_name = registered.name.clone();
     let endpoint_url = registered.endpoint.clone();
@@ -163,12 +312,12 @@ async fn handle<V: VercelDeployer>(
         })
         .await?;
 
-    Ok(Json(DeployVercelResponse {
+    Ok(DeployVercelResponse {
         endpoint_id,
         endpoint_name,
         endpoint_url,
         updated,
-    }))
+    })
 }
 
 /// A private scratch copy of the running config.
@@ -182,7 +331,7 @@ struct ScratchConfig {
 }
 
 impl ScratchConfig {
-    fn new(config: &Config, request: &DeployRequest) -> Result<Self, ApiError> {
+    fn new(config: &Config, name: &str) -> Result<Self, ApiError> {
         // tempfile's default directory mode follows the umask (0755 here);
         // the scratch file holds an endpoint credential, so the directory is
         // forced to owner-only.
@@ -200,14 +349,10 @@ impl ScratchConfig {
         // Only the endpoint the deploy can reuse or collide with is copied:
         // the library looks it up by the requested name. No other endpoint
         // credential, and no web or relay secret, reaches the scratch file.
-        let name = request
-            .endpoint_name
-            .clone()
-            .unwrap_or_else(|| default_endpoint_name(&request.project));
         let endpoints = config
             .endpoints
             .iter()
-            .filter(|endpoint| endpoint.name.eq_ignore_ascii_case(&name))
+            .filter(|endpoint| endpoint.name.eq_ignore_ascii_case(name))
             .cloned()
             .collect();
         Config {
@@ -234,12 +379,15 @@ fn deploy_error(error: DeployError) -> ApiError {
         DeployError::InvalidProject
         | DeployError::InvalidOrigin
         | DeployError::InvalidEndpointName
+        | DeployError::InvalidAccountId
+        | DeployError::InvalidWorkerName
+        | DeployError::InvalidRelayToken
         | DeployError::MissingProviderToken => ApiError::bad_request(message),
         DeployError::AccessDenied => ApiError::forbidden(message),
         DeployError::EndpointNameConflict { .. }
         | DeployError::EndpointCredentialConflict { .. } => ApiError::conflict(message),
         other => {
-            tracing::warn!(error = %other, "vercel deploy failed");
+            tracing::warn!(error = %other, "deploy failed");
             ApiError::internal("the deployment failed")
         }
     }
@@ -247,10 +395,7 @@ fn deploy_error(error: DeployError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use proxy_pool_core::config::{Capability, Config, EndpointAuth, EndpointConfig};
-    use proxy_pool_deploy::DeployRequest;
 
     use super::ScratchConfig;
 
@@ -267,17 +412,6 @@ mod tests {
         }
     }
 
-    fn request(endpoint_name: Option<&str>) -> DeployRequest {
-        DeployRequest {
-            project: "demo".into(),
-            origins: vec!["https://api.example".into()],
-            endpoint_name: endpoint_name.map(str::to_string),
-            relay_token: "dummy-relay-token-for-the-scratch-test".into(),
-            readiness_timeout: Duration::from_millis(50),
-            poll_interval: Duration::from_millis(5),
-        }
-    }
-
     #[test]
     fn the_scratch_copy_is_private_single_endpoint_and_cleaned_up() {
         let mut config = Config::default();
@@ -288,7 +422,7 @@ mod tests {
             .endpoints
             .push(endpoint("ep_b", "unrelated", "dummy-token-b"));
 
-        let scratch = ScratchConfig::new(&config, &request(Some("wanted"))).expect("the scratch");
+        let scratch = ScratchConfig::new(&config, "wanted").expect("the scratch");
         let path = scratch.path().to_path_buf();
 
         #[cfg(unix)]

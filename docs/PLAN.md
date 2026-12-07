@@ -1,6 +1,6 @@
 # proxy-pool - concrete implementation plan
 
-Status: M1-M6 implemented locally, including shared-bind HTTP/HTTPS/SOCKS5, traffic/connections/log views, route tests and restart-only listener/credential editing. No real-provider/live-client approval is inferred; provider fetch egress stays disabled. M7 planned. FR-047 legacy body deadline remains partial/planned, FR-086 proxy-auth rate limiting partial, FR-095 JSON logs planned, daily persistence open; Cloudflare deploy UI, bulk/sort UI, file picker and exact 960/640px layouts remain unimplemented (see SRS, UI-UX-SPEC and `docs/verification.md`).
+Status: M1-M6 implemented locally, including shared-bind HTTP/HTTPS/SOCKS5, traffic/connections/log views, route tests and restart-only listener/credential editing. No real-provider/live-client approval is inferred; provider fetch egress stays disabled. M7 planned. FR-047 legacy body deadline remains partial/planned, FR-086 proxy-auth rate limiting partial, FR-095 JSON logs planned, daily persistence open; M6.5 adds Cloudflare deploy (CLI, API, UI); bulk/sort UI, file picker and exact 960/640px layouts remain unimplemented (see SRS, UI-UX-SPEC and `docs/verification.md`).
 
 ## 1. Goal
 

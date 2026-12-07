@@ -6,6 +6,7 @@
 //! sent to a deployment whose identity was verified first.
 
 pub mod args;
+pub mod cloudflare;
 pub mod registration;
 pub mod secret;
 pub mod vercel;

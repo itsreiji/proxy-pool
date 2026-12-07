@@ -1,8 +1,9 @@
-//! HTTPS transport for the Vercel provider API.
+//! HTTPS transport shared by the provider APIs.
 //!
-//! The authority is fixed at compile time. Requests carry only a path, the
-//! connection always targets [`API_HOST`], TLS is required, and a redirect is
-//! returned as a status instead of being followed.
+//! The authority is fixed at compile time by the provider module that
+//! constructs the transport. Requests carry only a path, the connection always
+//! targets that authority, TLS is required, and a redirect is returned as a
+//! status instead of being followed.
 
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -27,12 +28,15 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub enum Method {
     Get,
     Post,
+    Put,
 }
 
 pub struct ProviderRequest {
     pub method: Method,
     pub path: String,
     pub body: Option<Vec<u8>>,
+    /// Content type of a body. `None` means `application/json`.
+    pub content_type: Option<String>,
 }
 
 impl fmt::Debug for ProviderRequest {
@@ -63,8 +67,9 @@ pub trait Transport {
 }
 
 pub struct HttpsTransport {
+    host: &'static str,
     timeout: Duration,
-    /// Test-only dial target. Production always dials [`API_HOST`]:443.
+    /// Test-only dial target. Production always dials `host`:443.
     #[cfg(test)]
     test_target: Option<TestTarget>,
 }
@@ -76,8 +81,10 @@ struct TestTarget {
 }
 
 impl HttpsTransport {
-    pub fn new(timeout: Duration) -> Self {
+    /// A transport for `host`, the provider authority fixed at compile time.
+    pub fn new(host: &'static str, timeout: Duration) -> Self {
         Self {
+            host,
             timeout,
             #[cfg(test)]
             test_target: None,
@@ -91,6 +98,7 @@ impl HttpsTransport {
         roots: rustls::RootCertStore,
     ) -> Self {
         Self {
+            host: API_HOST,
             timeout,
             test_target: Some(TestTarget { addr, roots }),
         }
@@ -109,6 +117,7 @@ impl Transport for HttpsTransport {
             return Err(DeployError::Provider);
         }
         let timeout = self.timeout;
+        let host = self.host;
         #[cfg(test)]
         let test_target = self.test_target.as_ref();
         let exchange = async move {
@@ -120,15 +129,15 @@ impl Transport for HttpsTransport {
                     target.roots.clone(),
                 ),
                 None => (
-                    TcpStream::connect((API_HOST, API_PORT)).await,
-                    ServerName::try_from(API_HOST).map_err(|_| DeployError::Provider)?,
+                    TcpStream::connect((host, API_PORT)).await,
+                    ServerName::try_from(host).map_err(|_| DeployError::Provider)?,
                     root_store(),
                 ),
             };
             #[cfg(not(test))]
             let (tcp, server, roots) = (
-                TcpStream::connect((API_HOST, API_PORT)).await,
-                ServerName::try_from(API_HOST).map_err(|_| DeployError::Provider)?,
+                TcpStream::connect((host, API_PORT)).await,
+                ServerName::try_from(host).map_err(|_| DeployError::Provider)?,
                 root_store(),
             );
             let tcp = tcp.map_err(|_| DeployError::Provider)?;
@@ -148,13 +157,14 @@ impl Transport for HttpsTransport {
             let method = match request.method {
                 Method::Get => http::Method::GET,
                 Method::Post => http::Method::POST,
+                Method::Put => http::Method::PUT,
             };
             let bearer = format!("Bearer {}", token.expose());
             let mut builder = Request::builder()
                 .method(method)
                 .uri(&request.path)
                 // Always the fixed authority, even for a test dial target.
-                .header(header::HOST, API_HOST)
+                .header(header::HOST, host)
                 .header(
                     header::AUTHORIZATION,
                     http::HeaderValue::from_str(&bearer).map_err(|_| DeployError::Provider)?,
@@ -166,7 +176,12 @@ impl Transport for HttpsTransport {
                 );
             let body = match request.body {
                 Some(body) => {
-                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    builder = builder.header(
+                        header::CONTENT_TYPE,
+                        request
+                            .content_type
+                            .unwrap_or_else(|| "application/json".into()),
+                    );
                     Full::new(Bytes::from(body))
                 }
                 None => Full::new(Bytes::new()),
@@ -326,6 +341,7 @@ mod tests {
                     method: Method::Get,
                     path: "/v9/projects/demo".into(),
                     body: None,
+                    content_type: None,
                 },
             )
             .await
@@ -372,6 +388,7 @@ mod tests {
                         method: Method::Get,
                         path: path.into(),
                         body: None,
+                        content_type: None,
                     },
                 )
                 .await

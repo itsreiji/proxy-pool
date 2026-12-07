@@ -7,7 +7,7 @@ use std::{
 };
 
 use proxy_pool_core::{
-    config::{Config, EndpointAuth, EndpointKind},
+    config::{Capability, EndpointAuth, EndpointKind},
     fetch::OriginPolicy,
 };
 use rand::{RngExt, distr::Alphanumeric};
@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::{
     ALLOWED_ORIGINS_ENV, DeployError, EndpointRegistration, RELAY_TOKEN_ENV, register_endpoint,
+    registration::{VERCEL_NAME_PREFIX, default_endpoint_name},
 };
 
 use super::{
@@ -65,6 +66,7 @@ pub struct DeployReport {
     pub endpoint_id: String,
     pub endpoint_name: String,
     pub endpoint_url: String,
+    pub capability: Capability,
     pub updated: bool,
 }
 
@@ -75,7 +77,10 @@ impl std::fmt::Display for DeployReport {
             "endpoint {} ({}) at {}",
             self.endpoint_id, self.endpoint_name, self.endpoint_url
         )?;
-        write!(f, "fetch only")
+        match self.capability {
+            Capability::Tunnel => write!(f, "tunnel only"),
+            Capability::Fetch => write!(f, "fetch only"),
+        }
     }
 }
 
@@ -122,7 +127,12 @@ where
     // Read-only: an existing endpoint with this name keeps its id and token,
     // so a repeated run upserts the same protected values. A collision that
     // cannot be reused is rejected before any provider mutation or probe.
-    let existing = existing_endpoint(config_path, request)?;
+    let name = request
+        .endpoint_name
+        .clone()
+        .unwrap_or_else(|| default_endpoint_name(VERCEL_NAME_PREFIX, &request.project));
+    let existing =
+        crate::registration::existing_endpoint(config_path, &name, EndpointKind::Vercel)?;
     let relay_token = existing
         .and_then(|endpoint| endpoint.relay_token)
         .unwrap_or_else(|| request.relay_token.clone());
@@ -172,12 +182,23 @@ where
     let auth = EndpointAuth::Token {
         token: relay_token.clone(),
     };
-    probe_until_healthy(health, request, &deployment.id, &endpoint_url, &auth).await?;
+    probe_until_healthy(
+        health,
+        &deployment.id,
+        &endpoint_url,
+        &auth,
+        request.readiness_timeout,
+        request.poll_interval,
+    )
+    .await?;
 
     let registered = register_endpoint(
         config_path,
         &EndpointRegistration {
-            project: request.project.clone(),
+            kind: EndpointKind::Vercel,
+            capability: Capability::Fetch,
+            name_prefix: VERCEL_NAME_PREFIX,
+            deployment: request.project.clone(),
             endpoint_name: request.endpoint_name.clone(),
             endpoint_url: endpoint_url.clone(),
             relay_token,
@@ -193,41 +214,9 @@ where
         endpoint_id: registered.id,
         endpoint_name: registered.name,
         endpoint_url,
+        capability: Capability::Fetch,
         updated: registered.updated,
     })
-}
-
-struct ExistingEndpoint {
-    relay_token: Option<String>,
-}
-
-fn existing_endpoint(
-    config_path: &Path,
-    request: &DeployRequest,
-) -> Result<Option<ExistingEndpoint>, DeployError> {
-    let config = Config::load(config_path).map_err(|error| DeployError::ConfigLoad {
-        reason: format!("{}: {error}", config_path.display()),
-    })?;
-    let name = request
-        .endpoint_name
-        .clone()
-        .unwrap_or_else(|| crate::registration::default_endpoint_name(&request.project));
-    let Some(endpoint) = config
-        .endpoints
-        .iter()
-        .find(|endpoint| endpoint.name.eq_ignore_ascii_case(&name))
-    else {
-        return Ok(None);
-    };
-    if endpoint.kind != EndpointKind::Vercel {
-        return Err(DeployError::EndpointNameConflict { name });
-    }
-    match &endpoint.auth {
-        EndpointAuth::Token { token } if !token.is_empty() => Ok(Some(ExistingEndpoint {
-            relay_token: Some(token.clone()),
-        })),
-        _ => Err(DeployError::EndpointCredentialConflict { name }),
-    }
 }
 
 async fn wait_until_ready<P>(
@@ -364,30 +353,34 @@ fn is_dns_label(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-async fn probe_until_healthy<H>(
+/// An authenticated `HEAD /health` wait shared by the provider flows.
+///
+/// `identifier` names the deployment in non-reflecting errors. Retries only
+/// transient server answers, bounded by `readiness_timeout`.
+pub(crate) async fn probe_until_healthy<H>(
     health: &mut H,
-    request: &DeployRequest,
-    deployment_id: &str,
+    identifier: &str,
     endpoint_url: &str,
     auth: &EndpointAuth,
+    readiness_timeout: Duration,
+    poll_interval: Duration,
 ) -> Result<(), DeployError>
 where
     H: HealthProbe,
 {
-    let started = Instant::now();
-    let deadline = started + request.readiness_timeout;
+    let deadline = Instant::now() + readiness_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(DeployError::HealthFailed {
-                deployment_id: deployment_id.into(),
+                deployment_id: identifier.into(),
             });
         }
         let status = match tokio::time::timeout(remaining, health.probe(endpoint_url, auth)).await {
             Ok(Ok(status)) => status,
             Ok(Err(_)) | Err(_) => {
                 return Err(DeployError::HealthFailed {
-                    deployment_id: deployment_id.into(),
+                    deployment_id: identifier.into(),
                 });
             }
         };
@@ -395,7 +388,7 @@ where
             204 => return Ok(()),
             301 | 302 | 303 | 307 | 308 => {
                 return Err(DeployError::Protected {
-                    deployment_id: deployment_id.into(),
+                    deployment_id: identifier.into(),
                 });
             }
             // Retry only transient server-side answers; every other status is
@@ -403,7 +396,7 @@ where
             408 | 429 | 500..=599 => {}
             _ => {
                 return Err(DeployError::Health {
-                    deployment_id: deployment_id.into(),
+                    deployment_id: identifier.into(),
                     status,
                 });
             }
@@ -411,9 +404,9 @@ where
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(DeployError::HealthFailed {
-                deployment_id: deployment_id.into(),
+                deployment_id: identifier.into(),
             });
         }
-        tokio::time::sleep(request.poll_interval.min(remaining)).await;
+        tokio::time::sleep(poll_interval.min(remaining)).await;
     }
 }

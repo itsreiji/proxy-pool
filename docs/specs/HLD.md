@@ -39,12 +39,12 @@ flowchart TB
 | `proxy-pool-cli` | The `proxy-pool` executable | clap subcommands `init`, `run`, `check`; `Error` mapping to exit codes |
 | `proxy-pool-server` | Cookie-authenticated JSON API, atomic config edits, embedded assets | `AppState`, config store, overview/connections/logs, settings PATCH, injected route tester |
 | `proxy-pool-ui` | Dioxus CSR console | Typed same-origin API client, manual observability refresh, diagnostic and restart-only settings forms |
-| `proxy-pool-deploy` | Local orchestration of Vercel deployment | Provider client and authenticated health verification; live-provider acceptance not established |
+| `proxy-pool-deploy` | Local orchestration of Vercel and Cloudflare deployments | Provider clients and authenticated health verification; live-provider acceptance not established |
 
 The server/UI are implemented, using JSON REST rather than Dioxus server
 functions (`API-SPEC.md` section 4). DTOs and pool/config types live in `core`.
 The CLI owns command parsing and shares deployment orchestration from
-`crates/deploy`; the Cloudflare deploy client/dialog remains deferred.
+`crates/deploy`; Cloudflare and Vercel deploy clients and dialogs are shipped.
 
 ## 4. Data flows
 

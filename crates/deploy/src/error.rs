@@ -19,6 +19,12 @@ pub enum DeployError {
     AmbiguousProvider,
     #[error("invalid project name")]
     InvalidProject,
+    #[error("invalid Cloudflare account id")]
+    InvalidAccountId,
+    #[error("invalid Cloudflare worker name")]
+    InvalidWorkerName,
+    #[error("Cloudflare returned an error response")]
+    CloudflareResponse,
     #[error("invalid endpoint name")]
     InvalidEndpointName,
     #[error("approved origins must be exact canonical HTTPS origins")]
@@ -27,6 +33,8 @@ pub enum DeployError {
     InvalidRelayToken,
     #[error("no Vercel access token: set VERCEL_TOKEN or pipe one on stdin")]
     MissingProviderToken,
+    #[error("no Cloudflare API token: set CLOUDFLARE_API_TOKEN or pipe one on stdin")]
+    MissingCloudflareToken,
     #[error("deployment {deployment_id} ended in state {state}; nothing was registered locally")]
     DeploymentFailed {
         deployment_id: String,
@@ -55,7 +63,7 @@ pub enum DeployError {
     #[error("deployment {deployment_id} health check failed; nothing was registered locally")]
     HealthFailed { deployment_id: String },
     #[error(
-        "endpoint '{name}' already exists and is not a Vercel endpoint; refusing to overwrite it"
+        "endpoint '{name}' already exists with another provider or relay type; refusing to overwrite it"
     )]
     EndpointNameConflict { name: String },
     #[error(

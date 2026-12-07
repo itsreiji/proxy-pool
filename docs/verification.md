@@ -245,7 +245,8 @@ coordinator runs it afterwards.
 
 These describe M5 at that checkpoint, not current M6 deferrals. The M6 section
 below supersedes traffic, connections, logs, listeners and route-test deferrals;
-bulk/sort, file picker, Cloudflare deployment and exact layouts remain open.
+M6.5 ships Cloudflare deployment; bulk/sort, file picker and exact layouts
+remain open.
 
 - The traffic card is reduced: overall totals and per-endpoint attempts,
   successes, failures, in-flight and latency. There are no per-route rows,
@@ -255,7 +256,7 @@ bulk/sort, file picker, Cloudflare deployment and exact layouts remain open.
 - The listeners page is read-only and shows TLS presence, not file paths.
 - Connections, logs, the logs tab, listener editing and the route test are M6.
 - Export and import use a textarea, not a file picker.
-- The Cloudflare deploy dialog is deferred; the Vercel dialog is shipped.
+- The Cloudflare deploy dialog was deferred in M5; M6.5 ships it.
 - The CSS has one 600px breakpoint and horizontally scrollable tables; the
   sticky name column and the 960/640px layouts from `UI-UX-SPEC.md` are not
   shipped.
@@ -359,6 +360,30 @@ and already-latched-shutdown handoffs (attempt, permit and row cleanup); and
 barrier-controlled tests observe the redaction publication window plus
 nonsensitive Debug reentry. Log targets still have no absolute byte cap, and no
 new browser run was performed for these Rust-only changes.
+
+### Cloudflare deploy (M6.5, 2026-12-06)
+
+Cloudflare deploy ships for both relay kinds (WS tunnel and fetch relay) in the
+CLI (`deploy cf`), the API (`POST /api/deploy/cloudflare`) and the console
+(provider choice in the Deploy relay dialog). The provider token is write-only
+and the relay credential is sent only after the workers.dev endpoint is
+resolved and an authenticated health 204 is verified. All evidence is local:
+fake Cloudflare transports and fixture Workers, never a live account.
+
+Locally rerun gate: `cargo fmt --check` exit 0, `cargo clippy --all-targets --
+-D warnings` exit 0, `cargo test` exit 0 with 685 passed, 0 failed across 46
+result groups, `git diff --check` exit 0, and `sh build.sh` (dx bundle
+--release) exit 0. Logs are `m65-gate-fmt.log`, `m65-gate-clippy.log`,
+`m65-gate-cargo-test.log` and `m65-gate-dx-build.log` under the evidence
+directory. Representative tests: `the_flow_uploads_enables_resolves_probes_and_registers_in_order`,
+`the_tunnel_upload_puts_a_module_bundle_with_the_secret_only_in_metadata`,
+`a_health_failure_registers_nothing`,
+`a_repeat_deploy_updates_the_same_endpoint_and_reuses_the_stored_credential`,
+`deploy_registers_a_tunnel_endpoint_under_the_default_name`,
+`the_provider_token_is_never_returned_or_stored`,
+`a_valid_cloudflare_fetch_deploy_maps_to_the_request`. No browser click-through
+was run for the new dialog; keyboard behavior relies on the shared dialog
+implementation.
 
 ### Named test evidence
 
@@ -473,9 +498,11 @@ routing and payload/connection lifecycle. No real provider/client was used here.
   targets and forbidden local/private literals/names before dialing. They
   change no health/traffic/latency/registry state; DNS resolution remains with
   the provider and the tunnel Worker's DNS-rebinding risk is unchanged.
-- Provider fetch egress remains disabled. Cloudflare deploy UI, bulk/sort UI
-  controls, file picker, sticky registry name column and exact 960/640px
-  layouts/full-screen sheets remain unimplemented. M7 packaging is planned.
+- Provider fetch egress remains disabled. Bulk/sort UI controls, file picker,
+  sticky registry name column and exact 960/640px layouts/full-screen sheets
+  remain unimplemented. M7 packaging is planned. Cloudflare deploy (tunnel and
+  fetch) ships in M6.5 with local fixtures only; no live Cloudflare account or
+  deployment was exercised.
 - Retained review gaps remain: Task 6 admission test timing assumptions;
   Task 8 exact upgrade-failure/already-latched handoff schedules have inspection
   rather than deterministic integration coverage; Task 10 registration race

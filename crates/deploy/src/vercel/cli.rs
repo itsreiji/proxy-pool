@@ -58,7 +58,10 @@ pub fn run(args: Args) -> Result<(), DeployError> {
     request.validate()?;
 
     let token = provider_token(args.token_stdin)?;
-    let mut api = VercelApi::new(HttpsTransport::new(PROVIDER_TIMEOUT), token);
+    let mut api = VercelApi::new(
+        HttpsTransport::new(crate::vercel::transport::API_HOST, PROVIDER_TIMEOUT),
+        token,
+    );
     let mut health = RelayHealthProbe {
         timeout: HEALTH_TIMEOUT,
     };

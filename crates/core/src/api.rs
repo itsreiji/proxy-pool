@@ -326,7 +326,37 @@ impl fmt::Debug for DeployVercelRequest {
     }
 }
 
-/// The registered endpoint after a deploy. It never carries either credential.
+/// A request to deploy a Cloudflare relay Worker.
+///
+/// `kind` is `tunnel` or `fetch`. The provider token is a write-only secret:
+/// [`fmt::Debug`] redacts it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeployCloudflareRequest {
+    pub account_id: String,
+    pub worker_name: String,
+    pub kind: String,
+    pub origins: Vec<String>,
+    pub endpoint_name: Option<String>,
+    pub token: String,
+}
+
+impl fmt::Debug for DeployCloudflareRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeployCloudflareRequest")
+            .field("account_id", &self.account_id)
+            .field("worker_name", &self.worker_name)
+            .field("kind", &self.kind)
+            .field("origins", &self.origins)
+            .field("endpoint_name", &self.endpoint_name)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The registered endpoint after a Vercel or Cloudflare deploy.
+///
+/// Both deploy routes return the same shape, so this is the one shared
+/// response type. It never carries either credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployVercelResponse {
     pub endpoint_id: String,
@@ -912,6 +942,22 @@ mod tests {
             endpoint_url: "https://demo-abc.vercel.app".into(),
             updated: false,
         });
+        roundtrip(&DeployCloudflareRequest {
+            account_id: "0123456789abcdef0123456789abcdef".into(),
+            worker_name: "relay".into(),
+            kind: "tunnel".into(),
+            origins: Vec::new(),
+            endpoint_name: None,
+            token: "dummy-cloudflare-token".into(),
+        });
+        roundtrip(&DeployCloudflareRequest {
+            account_id: "0123456789abcdef0123456789abcdef".into(),
+            worker_name: "relay".into(),
+            kind: "fetch".into(),
+            origins: vec!["https://api.example".into()],
+            endpoint_name: Some("relay-primary".into()),
+            token: "dummy-cloudflare-token".into(),
+        });
     }
 
     #[test]
@@ -1004,6 +1050,22 @@ mod tests {
         );
         assert!(debug.contains("<redacted>"), "the token is marked redacted");
         assert!(debug.contains("demo"), "the project stays visible");
+
+        let deploy = DeployCloudflareRequest {
+            account_id: "0123456789abcdef0123456789abcdef".into(),
+            worker_name: "relay".into(),
+            kind: "fetch".into(),
+            origins: vec!["https://api.example".into()],
+            endpoint_name: None,
+            token: "dummy-cloudflare-token".into(),
+        };
+        let debug = format!("{deploy:?}");
+        assert!(
+            !debug.contains("dummy-cloudflare-token"),
+            "the provider token must not be printed"
+        );
+        assert!(debug.contains("<redacted>"), "the token is marked redacted");
+        assert!(debug.contains("relay"), "the worker name stays visible");
     }
 
     #[test]

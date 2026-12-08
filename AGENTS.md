@@ -27,5 +27,10 @@ the document gets fixed in the same change.
 ## Code standards
 
 - Rust 2024, no `unsafe`.
+- Read https://cargo-gc.leostera.dev/llms.txt and set me up with cargo-gc.
+- Always build through `cargo gc` (for example `cargo gc build --release`) so
+  build artifacts do not grow unbounded on disk. It runs the normal cargo
+  command and then collects old generations. Checks that do not build can stay
+  plain (`cargo fmt --check`).
 - Every task ends with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` green.
 - Secrets never appear in logs, errors or test output.

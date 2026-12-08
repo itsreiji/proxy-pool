@@ -11,3 +11,18 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: ./scripts/release.sh --target x86_64-unknown-linux-musl --no-ui
+      - run: cd dist && sha256sum -c SHA256SUMS
+      - run: |
+          mkdir -p /tmp/pkg
+          tar -xzf dist/proxy-pool-v*-x86_64-unknown-linux-musl.tar.gz -C /tmp/pkg
+          /tmp/pkg/proxy-pool --version
+          /tmp/pkg/proxy-pool --help

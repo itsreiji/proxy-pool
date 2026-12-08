@@ -143,14 +143,14 @@ This document states functional requirements (FR-xxx) and non-functional require
 | NFR-004 | Tunnels stream without whole-body buffering. | must | implemented | test |
 | NFR-005 | Accepted connections, including negotiation, share one semaphore (`max_connections`) across HTTP/HTTPS/SOCKS5. CONNECT tunnels run as detached tasks and release admission after HTTP upgrade or the SOCKS5 success reply/handoff. | must | implemented M6 | test (`tls_connect_upgrades_release_listener_permits_and_close_on_shutdown`, `listener_admission_spans_handshake_setup_and_reply_but_not_detached_copy`), inspection |
 | NFR-006 | Rust 2024, no unsafe, and fmt, clippy with -D warnings, and tests green. | must | implemented | inspection |
-| NFR-007 | Static Linux binaries for x86_64 and aarch64. | must | planned M7 | manual check |
+| NFR-007 | Static Linux binaries for x86_64 and aarch64. | must | implemented M7: `scripts/release.sh` builds `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` archives; the aarch64 binary was verified static on the host, x86_64 is built in CI | inspection (`docs/verification.md`) |
 | NFR-008 | Config migrations keep older schema files loadable. | should | planned | test |
 | NFR-009 | WCAG AA contrast in both themes and complete keyboard operation. | must | implemented in source; M6 sampled contrast, keyboard and reflow checks recorded, not a complete accessibility or cross-browser approval | automated Chromium checks (Tasks 14-16/FIX1 in `docs/verification.md`); full manual/screen-reader check unrun |
 | NFR-010 | One binary with the embedded UI. | should | implemented M5 behind the `embedded-ui` feature | inspection |
 | NFR-011 | Structured logs with levels and secret redaction. | should | implemented | inspection |
 | NFR-012 | README, PLAN, relay, and verification docs stay current with shipped behavior. | should | M6 named documents reconciled locally in Task 17; this is not a global documentation or provider-acceptance audit | inspection (`task-17-report.md` doc mapping and task-only diff); fresh commands in `docs/verification.md` |
 | NFR-013 | No secret appears in API reads. | must | implemented M5 | test (`response_has_no_token_or_pass`, `settings_never_returns_secrets`, `endpoint_summary_never_carries_secrets`) |
-| NFR-014 | Ship a systemd unit example. | should | planned M7 | inspection |
+| NFR-014 | Ship a systemd unit example. | should | implemented M7: `packaging/systemd/proxy-pool.service` | inspection (`systemd-analyze verify`, see `docs/verification.md`) |
 
 ## 11. Traceability and evidence
 

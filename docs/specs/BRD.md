@@ -35,7 +35,7 @@ The primary user is one operator on Linux, often on a laptop or a small server (
 - Fetch relay and Vercel deployment (implemented locally M4; provider egress disabled and FR-011 still planned).
 - Dioxus web UI for administration (planned M5).
 - Config schema with 0600 atomic writes and Argon2id password hashes (implemented, schema 1).
-- Packaging for Linux (planned M7).
+- Packaging for Linux (implemented M7: static musl archives with checksums and a systemd unit).
 
 ### Out of scope
 

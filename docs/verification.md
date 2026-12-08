@@ -475,6 +475,60 @@ routing and payload/connection lifecycle. No real provider/client was used here.
 | --- | --- | --- | --- | --- |
 | | | | | |
 
+### Packaging (M7, 2026-12-08)
+
+`scripts/release.sh` builds the CLI for the musl targets, packages each archive
+with the licenses, README and systemd unit, and regenerates `SHA256SUMS`. Run
+on this host (`aarch64-unknown-linux-gnu`, rustc 1.100.1) with the UI bundle
+embedded:
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Release build + archive | `scripts/release.sh --target aarch64-unknown-linux-musl` | `dist/proxy-pool-v0.1.0-aarch64-unknown-linux-musl.tar.gz`, `SHA256SUMS` |
+| Checksum | `cd dist && sha256sum -c SHA256SUMS` | OK |
+| Static binary | `ldd /tmp/m7/proxy-pool` | not a dynamic executable (no `PT_INTERP`) |
+| Version | `/tmp/m7/proxy-pool --version` | `proxy-pool 0.1.0` |
+| Archive contents | `tar -tzf ...` | `proxy-pool`, `proxy-pool.service`, `README.md`, `LICENSE-MIT`, `LICENSE-APACHE` |
+| Unit syntax | `systemd-analyze verify packaging/systemd/proxy-pool.service` | parses; the only unit error is the missing `/usr/local/bin/proxy-pool` on this host |
+
+Not run: the x86_64 archive (this aarch64 host has no x86_64 musl C compiler;
+the CI packaging job covers it), a clean-machine `init`/`check` run, starting
+or stopping the unit, and any release tag or publication.
+
+### Live relay findings (2026-12-08)
+
+Deploying against a real Cloudflare account and speaking to the deployed Worker
+from the real client found three defects the local fixtures could not:
+
+- The Cloudflare API paths lacked `/client/v4`; every call answered 404.
+- Multipart module parts carried no `filename`, which Cloudflare uses as the
+  module path; the upload was rejected (10021).
+- The tunnel Worker never set `server.binaryType = "arraybuffer"`, so the live
+  runtime delivered binary frames as `Blob` and both the handshake and the byte
+  pipe rejected them. The node harness now emulates the platform's Blob default
+  (4 worker tests fail without the fix) and the tests pass with it.
+
+After the fixes, `deploy cf` succeeds for tunnel and fetch Workers, and a
+CONNECT through the proxy, a bound pool and the tunnel Worker reaches
+`https://github.com` (200). The fetch-only Worker needed a routed default
+export (`export default { fetch: handleFetch }`); without it the upload
+succeeded but the workers.dev route answered 404.
+
+### Production release (2026-12-08)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| SIGTERM drain | `timeout -s TERM 4 proxy-pool run --bind 127.0.0.1:0` | `shutdown complete`; before the fix the process exited 143 without draining |
+| SIGINT drain | `timeout -s INT 4 proxy-pool run --bind 127.0.0.1:0` | `shutdown complete` |
+| Smoke test | `scripts/smoke.sh dist/proxy-pool-v0.1.0-aarch64-unknown-linux-musl.tar.gz` | PASS (init, check, listeners, /healthz 200, UI, proxy 407, graceful shutdown) |
+| Prebuilt UI | `scripts/release.sh --target aarch64-unknown-linux-musl --ui-prebuilt` | archive written |
+| Tag guard | tag `v9.9.9` on a 0.1.0 tree | `release: tag v9.9.9 does not match version 0.1.0`, exit 1; `--allow-version-mismatch` proceeds |
+| Workflow YAML | `yaml.safe_load(.github/workflows/release.yml)` | parses |
+| Publish dry run | local archives + `sha256sum -c` + changelog `awk` | checksum OK, notes extracted |
+
+Not run: the release workflow itself, `gh release create`, the aarch64 arm
+runner, and systemd start/stop on a real machine.
+
 ### Conservative scope and remaining work
 
 - FR-047 remains partial/planned: fetch deadlines are implemented, legacy
@@ -500,7 +554,8 @@ routing and payload/connection lifecycle. No real provider/client was used here.
   the provider and the tunnel Worker's DNS-rebinding risk is unchanged.
 - Provider fetch egress remains disabled. Bulk/sort UI controls, file picker,
   sticky registry name column and exact 960/640px layouts/full-screen sheets
-  remain unimplemented. M7 packaging is planned. Cloudflare deploy (tunnel and
+  remain unimplemented. M7 packaging ships the release script and unit; no
+  release was cut or published. Cloudflare deploy (tunnel and
   fetch) ships in M6.5 with local fixtures only; no live Cloudflare account or
   deployment was exercised.
 - Retained review gaps remain: Task 6 admission test timing assumptions;

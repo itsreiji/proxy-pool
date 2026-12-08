@@ -1,6 +1,6 @@
 # proxy-pool - concrete implementation plan
 
-Status: M1-M6 implemented locally, including shared-bind HTTP/HTTPS/SOCKS5, traffic/connections/log views, route tests and restart-only listener/credential editing. No real-provider/live-client approval is inferred; provider fetch egress stays disabled. M7 planned. FR-047 legacy body deadline remains partial/planned, FR-086 proxy-auth rate limiting partial, FR-095 JSON logs planned, daily persistence open; M6.5 adds Cloudflare deploy (CLI, API, UI); bulk/sort UI, file picker and exact 960/640px layouts remain unimplemented (see SRS, UI-UX-SPEC and `docs/verification.md`).
+Status: M1-M7 implemented locally, including shared-bind HTTP/HTTPS/SOCKS5, traffic/connections/log views, route tests, restart-only listener/credential editing and release packaging (static musl archives, checksums, systemd unit) and a tag-driven release workflow with smoke tests. No real-provider/live-client approval is inferred; provider fetch egress stays disabled. FR-047 legacy body deadline remains partial/planned, FR-086 proxy-auth rate limiting partial, FR-095 JSON logs planned, daily persistence open; M6.5 adds Cloudflare deploy (CLI, API, UI); bulk/sort UI, file picker and exact 960/640px layouts remain unimplemented (see SRS, UI-UX-SPEC and `docs/verification.md`).
 
 ## 1. Goal
 
@@ -371,7 +371,7 @@ Global flags in the design: `--config <path>`, `--bind`, `--no-web`, `--log-leve
 4. **M4 - Fetch relay + Vercel**: fetch protocol, Vercel deploy, capability gating. Implemented locally; provider fetch egress remains disabled by the safety gate.
 5. **M5 - Web UI (Dioxus)**: `dx` setup, login/JWT route, pools page (traffic card, registry, deploy/test/manage dialogs), listeners/bindings pages, embedded bundle in the binary. Implemented; original M6 deferrals are now shipped except the remaining items in the status line.
 6. **M6 - SOCKS5 + HTTPS listener + traffic/log detail**: implemented locally with automated Rust/release-build evidence and scoped Chromium fixtures, not provider/deployment/live-client acceptance. Remaining partial/planned work is named in the status line and SRS.
-7. **M7 - Packaging**: static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd.
+7. **M7 - Packaging**: static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd. Implemented: `scripts/release.sh` builds `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` archives with `SHA256SUMS`, `packaging/systemd/proxy-pool.service` ships with the docs, and `.github/workflows/release.yml` publishes a tagged release after `scripts/smoke.sh` passes on each architecture.
 
 ## 13. Open decisions
 

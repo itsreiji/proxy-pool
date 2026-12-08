@@ -84,7 +84,7 @@ The Cloudflare tunnel harness fakes the runtime and backs `connect()` with `node
 - M4 (fetch relay and Vercel): locally covered by the suites above (fetch request shaping with `x-relay-target`/path, two-way header stripping, redirects not followed, inert SSRF refusal, Vercel fetch-only capability gating, CONNECT with no tunnel endpoint failing explicitly, admission-anchored deadlines and no replay). Remaining and not run: a reviewed provider connector enforcing connection-time public-address binding plus TLS identity, a live deployment/fetch check, and the manual rows in `docs/verification.md`.
 - M5 (UI): delivered: the JSON API via `tower::ServiceExt`, JWT login and rate limit, UI unit tests for parsing, filters, forms and rendered-state guards, and `dx build`. The browser smoke test is still pending; its checklist is in `docs/verification.md`.
 - M6 (SOCKS5, HTTPS, traffic): SOCKS5 CONNECT and RFC 1929 auth, HTTPS listener with a test cert, traffic counters, log redaction and export.
-- M7 (packaging): the release binary runs `--version`, `init` and `check` from a clean directory; the systemd unit starts and stops.
+- M7 (packaging): delivered: `scripts/release.sh` builds a static musl archive, `SHA256SUMS` verifies, and `scripts/smoke.sh` runs `init` and `check` from a clean directory, serves the console and proxy on ephemeral ports, asserts the 407 proxy auth, and asserts a graceful SIGTERM drain; the unit parses under `systemd-analyze verify`. The release workflow runs the smoke test per architecture. Still open: starting/stopping the unit on a real machine.
 
 ## Fuzz targets (Planned)
 
@@ -138,4 +138,4 @@ Timing-sensitive suites are `forward.rs` (504 after a 1s connect timeout), `conn
 - M4 local: fetch relay and Vercel capability gating are covered by the Rust and Node suites above; provider egress acceptance remains open because production fetch is disabled.
 - M5: UI API tests, UI unit tests and `dx build` pass. The browser smoke test and the manual checklist in `docs/verification.md` remain open.
 - M6: SOCKS5, HTTPS and traffic detail covered.
-- M7: the packaged binary and systemd unit pass a clean-machine run; `docs/verification.md` rows are filled for real magpie and real Worker runs.
+- M7: the release archive builds and its checksum and binary were verified locally (`docs/verification.md`); a clean-machine `init`/`check` run and unit start/stop remain open, and `docs/verification.md` rows for real magpie and real Worker runs stay empty.

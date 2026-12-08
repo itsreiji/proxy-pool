@@ -40,8 +40,8 @@ magpie's official binary is the intended proxy client. The browser UI is for adm
 | M3 Pool core | Endpoints, pools, bindings; all seven strategies; health monitor; failover; per-endpoint concurrency; timeouts | Implemented M3 |
 | M4 Fetch relay and Vercel | `x-relay-target` / `x-relay-path` protocol; Vercel deploy; capability gating | Implemented locally M4; provider fetch egress disabled |
 | M5 Web UI | Dioxus setup; login and JWT; pools page with traffic card and registry; deploy, test, and manage dialogs; listeners and bindings pages; embedded bundle | Implemented M5 (connections, logs, listener editing, byte-accurate traffic and the route test are M6) |
-| M6 SOCKS5, HTTPS, detail | SOCKS5 listener; HTTPS listener; traffic and log detail | Planned M6 |
-| M7 Packaging | Static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd unit | Planned M7 |
+| M6 SOCKS5, HTTPS, detail | SOCKS5 listener; HTTPS listener; traffic and log detail | Implemented locally M6 |
+| M7 Packaging | Static Linux binaries (x86_64, aarch64), checksums, `cargo install`, docs, systemd unit | Implemented M7 (`scripts/release.sh`, `packaging/systemd/`); no release cut |
 
 The config surface in schema 1 is `[web]`, `[proxy]`, `[relay]`, and the `[[endpoints]]`, `[[pools]]`, and `[[bindings]]` arrays.
 

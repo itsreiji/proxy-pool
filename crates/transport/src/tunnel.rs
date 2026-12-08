@@ -205,6 +205,13 @@ fn parse_reply(text: &str, pending: VecDeque<Bytes>) -> Result<VecDeque<Bytes>, 
         "target" => Err(Error::TargetRejected(
             reply.detail.unwrap_or_else(|| code.clone()),
         )),
+        // A fixed worker code, not provider text: the Worker accepted the
+        // tunnel but its own TCP connect to the target failed. Cloudflare
+        // refuses sockets to its own IP ranges, which a Cloudflare-hosted
+        // target like cloudflare.com resolves to.
+        "connect" => Err(Error::Handshake(
+            "the worker could not connect to the target".into(),
+        )),
         // An unknown code is Worker-supplied text: never echo it. It can be a
         // credential-shaped token (hex, base64url) and this message is logged.
         _ => Err(Error::Handshake("worker refused the tunnel".into())),

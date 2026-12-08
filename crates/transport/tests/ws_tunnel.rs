@@ -178,6 +178,21 @@ async fn target_rejected_is_reported() {
 }
 
 #[tokio::test]
+async fn a_target_connect_failure_is_reported_by_name() {
+    let worker = worker_with(Behavior::RejectCode("connect".to_string())).await;
+    let cfg = endpoint(worker.addr, common::TOKEN, 2000);
+    let err = match WsTunnel::open(&cfg, "echo.test", 80).await {
+        Ok(_) => panic!("expected the worker to refuse the target"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("could not connect to the target"),
+        "the known code is named: {message}"
+    );
+}
+
+#[tokio::test]
 async fn an_unknown_worker_code_is_not_echoed() {
     const CODE: &str = "0123456789abcdef0123456789abcdef";
     let worker = worker_with(Behavior::RejectCode(CODE.to_string())).await;

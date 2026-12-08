@@ -77,6 +77,8 @@ npx wrangler secret put MAGPIE_RELAY_TOKEN   # or the two Basic secrets
 
 `wrangler.toml` holds the Worker name, entry point and compatibility date. Secrets are set with wrangler, never committed. Configure exactly one auth form: `MAGPIE_RELAY_TOKEN`, or `MAGPIE_RELAY_USER` + `MAGPIE_RELAY_PASSWORD`. With no credential binding the Worker refuses everything with 403; it is never an open relay. Redeploying the script does not change secrets.
 
+Limitation: a Worker cannot open TCP sockets to Cloudflare's own IP ranges (the runtime documents this for `connect()`). Targets hosted on Cloudflare, such as `cloudflare.com` or `1.1.1.1`, therefore fail through a tunnel endpoint with `502 Bad Gateway` (logged as `the worker could not connect to the target`), while other targets work. A client that probes a Cloudflare-hosted URL to discover its public IP (for example `https://www.cloudflare.com/cdn-cgi/trace`) fails through this relay; point it at a non-Cloudflare URL or route that client elsewhere.
+
 ## Vercel fetch deployment (M4)
 
 `proxy-pool deploy vercel` implements the CLI part of `docs/PLAN.md` sections 2.4 and 6.5. It does not change deployment protection.

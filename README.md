@@ -89,6 +89,7 @@ and open decisions are tracked in [docs/PLAN.md](docs/PLAN.md) and
 - Verification evidence: [docs/verification.md](docs/verification.md)
 - UI design direction: [DESIGN.md](DESIGN.md)
 - Implementation plans: [docs/superpowers/plans/](docs/superpowers/plans/)
+- Security policy: [SECURITY.md](SECURITY.md)
 
 ## License
 

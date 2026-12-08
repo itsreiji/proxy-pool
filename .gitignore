@@ -6,5 +6,4 @@
 kilo2.json
 
 # Resolved per checkout (see M5 plan)
-Cargo.lock
 .env

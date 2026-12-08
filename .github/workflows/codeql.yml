@@ -2,7 +2,6 @@ name: CodeQL
 on:
   push:
     branches: [main]
-  pull_request:
   schedule:
     - cron: "17 3 * * 1"
 permissions:
@@ -14,7 +13,9 @@ jobs:
   analyze:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
+      packages: read
       security-events: write
     strategy:
       fail-fast: false

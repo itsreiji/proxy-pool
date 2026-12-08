@@ -58,7 +58,15 @@ done
 VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/cli/Cargo.toml | head -n 1)
 [ -n "$VERSION" ] || { echo "release: cannot read the version from crates/cli/Cargo.toml" >&2; exit 1; }
 
-TAG=${GITHUB_REF_NAME:-$(git describe --tags --exact-match HEAD 2>/dev/null || true)}
+# GITHUB_REF_NAME is only a tag on tag-triggered runs; on a branch push it is
+# the branch name.
+TAG=""
+case "${GITHUB_REF_NAME:-}" in
+    v*) TAG=$GITHUB_REF_NAME ;;
+esac
+if [ -z "$TAG" ]; then
+    TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+fi
 if [ -n "$TAG" ] && [ "$TAG" != "v$VERSION" ] && [ "$ALLOW_MISMATCH" = 0 ]; then
     echo "release: tag $TAG does not match version $VERSION (crates/cli/Cargo.toml)" >&2
     exit 1

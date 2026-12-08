@@ -1,0 +1,79 @@
+name: release
+
+# A v* tag cuts a release: build the UI once, build and smoke each musl
+# archive on its own architecture, then publish the archives with checksums
+# and the matching CHANGELOG section as notes.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      # The slow step; cached by rust-cache between runs.
+      - run: cargo install dioxus-cli --locked
+      - run: sh crates/ui/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: crates/ui/dist
+
+  release:
+    needs: ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          # If this runner is unavailable for the repository, cross-build
+          # instead: gcc-aarch64-linux-gnu plus an aarch64-linux-musl C
+          # compiler, documented in docs/specs/DEPLOYMENT-PLAN.md.
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: crates/ui/dist
+      - run: ./scripts/release.sh --target ${{ matrix.target }} --ui-prebuilt
+      - run: cd dist && sha256sum -c SHA256SUMS
+      - run: ./scripts/smoke.sh dist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proxy-pool-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      # One SHA256SUMS over every archive, not one per job.
+      - run: (cd dist && sha256sum *.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - run: |
+          awk -v tag="## [$GITHUB_REF_NAME]" 'index($0, tag) == 1 {printing=1; next} printing && /^## \[/ {exit} printing' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section for $GITHUB_REF_NAME" >&2; exit 1; }
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --notes-file notes.md --verify-tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

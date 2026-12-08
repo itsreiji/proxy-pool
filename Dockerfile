@@ -9,7 +9,7 @@
 # carry; the runtime stage only adds a shell, CA certificates and the
 # unprivileged user for operations.
 
-FROM rust:1.88-alpine AS build
+FROM rust:1.100-alpine AS build
 RUN apk add --no-cache build-base perl
 WORKDIR /src
 COPY . .

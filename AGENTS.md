@@ -46,9 +46,10 @@ the document gets fixed in the same change.
   [--no-ui]` and `scripts/smoke.sh <archive>`. CI is
   `.github/workflows/ci.yml`; the tag-driven release is
   `.github/workflows/release.yml`.
-- Security workflows: CodeQL (`.github/workflows/codeql.yml`), the RustSec
-  audit (`.github/workflows/audit.yml`) and Dependabot
-  (`.github/dependabot.yml`). The reporting policy is `SECURITY.md`.
+- Security: the RustSec audit (`.github/workflows/audit.yml`) and Dependabot
+  (`.github/dependabot.yml`); the reporting policy is `SECURITY.md`. CodeQL is
+  not wired because code scanning needs GitHub Advanced Security on a private
+  repository (it is free on public ones).
 - Container: `docker build -t proxy-pool .` (add
   `--build-arg EMBED_UI=true` after building the UI).
 - The version lives in `crates/cli/Cargo.toml`. Every release adds a

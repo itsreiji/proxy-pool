@@ -58,7 +58,7 @@ done
 VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/cli/Cargo.toml | head -n 1)
 [ -n "$VERSION" ] || { echo "release: cannot read the version from crates/cli/Cargo.toml" >&2; exit 1; }
 
-TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+TAG=${GITHUB_REF_NAME:-$(git describe --tags --exact-match HEAD 2>/dev/null || true)}
 if [ -n "$TAG" ] && [ "$TAG" != "v$VERSION" ] && [ "$ALLOW_MISMATCH" = 0 ]; then
     echo "release: tag $TAG does not match version $VERSION (crates/cli/Cargo.toml)" >&2
     exit 1

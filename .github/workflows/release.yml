@@ -19,7 +19,7 @@ jobs:
       # The slow step: compiled once per runner image generation.
       - run: cargo install dioxus-cli --locked
       - run: sh crates/ui/build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ui-dist
           path: crates/ui/dist
@@ -52,7 +52,7 @@ jobs:
       - run: ./scripts/release.sh --target ${{ matrix.target }} --ui-prebuilt
       - run: cd dist && sha256sum -c SHA256SUMS
       - run: ./scripts/smoke.sh dist/*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: proxy-pool-${{ matrix.target }}
           path: dist/*.tar.gz

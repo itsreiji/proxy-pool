@@ -83,7 +83,10 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://$WEB/healthz") || fail "he
 [ "$CODE" = "200" ] || fail "healthz returned $CODE"
 echo "smoke: /healthz 200"
 
-curl -s "http://$WEB/" | grep -qi "<html" || fail "the console did not serve the UI"
+PAGE=$(curl -s "http://$WEB/")
+printf '%s' "$PAGE" | grep -qi "<html" || fail "the console did not serve the UI"
+# The built-in notice is also an HTML page, so its text is the real signal.
+printf '%s' "$PAGE" | grep -qi "UI not built" && fail "the binary has no embedded UI bundle"
 echo "smoke: UI served"
 
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -x "http://$PROXY" http://example.com) || true

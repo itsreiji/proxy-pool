@@ -157,10 +157,10 @@ sudo install -d -m 0700 -o proxy-pool -g proxy-pool /etc/proxy-pool
 sudo -u proxy-pool proxy-pool init --config /etc/proxy-pool/config.toml
 sudo install -m 0644 proxy-pool.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now proxy-pool
+sudo systemctl enable --now proxy-pool.service
 ```
 
-`init` prints the web and proxy credentials once; the unit then reads the config as the `proxy-pool` user. The service needs read access to the TLS cert and key once the HTTPS listener is configured. `Restart=on-failure` does not cover a clean `systemctl stop`.
+`init` prints the web and proxy credentials once; the unit then reads the config as the `proxy-pool` user. The service needs read access to the TLS cert and key once the HTTPS listener is configured. `Restart=on-failure` does not cover a clean `systemctl stop`; the process drains on SIGTERM.
 
 ## Production deployment checklist
 
@@ -182,7 +182,7 @@ On the target host, as root:
    Save the printed web and proxy credentials immediately; nothing can
    reveal them later.
 4. `sudo install -m 0644 proxy-pool.service /etc/systemd/system/` then
-   `sudo systemctl daemon-reload && sudo systemctl enable --now proxy-pool`.
+   `sudo systemctl daemon-reload && sudo systemctl enable --now proxy-pool.service`.
 5. Verify: `proxy-pool check --config /etc/proxy-pool/config.toml`,
    `curl -s http://127.0.0.1:8787/healthz` (200), and one request through the
    proxy without credentials (407).
@@ -221,7 +221,7 @@ The tag triggers `.github/workflows/release.yml`: it builds the UI bundle, build
 2. Back up the config (0600) and the current binary (keep the previous
    archive: it is the rollback artifact).
 3. Verify the new archive's checksum, then stop the service
-   (`systemctl stop proxy-pool`, or Ctrl-C in the foreground). The process
+   (`systemctl stop proxy-pool.service`, or Ctrl-C in the foreground). The process
    drains on SIGTERM.
 4. Replace `/usr/local/bin/proxy-pool` with the new binary.
 5. Run `proxy-pool check --config <path>`.

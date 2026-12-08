@@ -5,7 +5,7 @@ use std::{
     future::Future, io::ErrorKind, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
 };
 
-use proxy_pool_core::{config::Config, observability::LogBuffer, pool::Registry};
+use proxy_pool_core::{config::Config, observability::LogBuffer};
 use proxy_pool_proxy::{
     health::spawn_health_monitor,
     pool::{PoolRuntime, SharedRuntime},
@@ -57,18 +57,42 @@ pub async fn run(args: Args, logs: Arc<LogBuffer>) -> Result<(), Error> {
     }
     config.validate()?;
 
-    let serving = serve_with_path(config, path, args.no_web, logs, async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "failed to listen for Ctrl-C");
-        }
-    })
-    .await?;
+    let serving = serve_with_path(config, path, args.no_web, logs, shutdown_signal()).await?;
     tracing::info!(
         proxy = %serving.proxy,
         web = ?serving.web,
         "shutdown complete"
     );
     Ok(())
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM on Unix (the signal systemd sends when
+/// a unit stops), so both paths drain through the same shutdown.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                tracing::error!(%error, "failed to listen for SIGTERM");
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    tracing::error!(%error, "failed to listen for Ctrl-C");
+                }
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "failed to listen for Ctrl-C");
+        }
+    }
 }
 
 /// Serves the proxy and, unless `no_web`, the web console until `shutdown`
@@ -122,25 +146,27 @@ pub(crate) async fn serve_with_path(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // The proxy monitors endpoints only through a PoolRuntime. With no pools
-    // the console would show every endpoint as `unknown` forever, so the web
-    // server owns a monitor over all configured endpoints instead. It is
-    // joined below with a bound, so a slow in-flight probe never delays the
-    // drain for longer than DRAIN_TIMEOUT.
-    let health_monitor = if !no_web && pools.is_none() {
-        Some(spawn_health_monitor(
-            Arc::new(Registry::from_config(&config)),
-            Arc::clone(&shared.health),
-            shutdown_rx.clone(),
-        ))
-    } else {
-        None
-    };
-
-    let (web_addr, web_task) = if no_web {
-        (None, None)
+    let (web_addr, web_task, health_monitor) = if no_web {
+        (None, None, None)
     } else {
         let state = AppState::from_config_with_runtime(config, config_path, &shared)?;
+        // The proxy monitors endpoints only through a PoolRuntime. With no
+        // pools the console would show every endpoint as `unknown` forever, so
+        // the web server owns a monitor over all configured endpoints instead.
+        // It follows the live config, so endpoints added, edited or removed
+        // from the console are probed without a restart. It is joined below
+        // with a bound, so a slow in-flight probe never delays the drain for
+        // longer than DRAIN_TIMEOUT.
+        let health_monitor = if pools.is_none() {
+            let store = state.store();
+            Some(spawn_health_monitor(
+                move || store.snapshot().endpoints,
+                Arc::clone(&shared.health),
+                shutdown_rx.clone(),
+            ))
+        } else {
+            None
+        };
         let web = WebServer::bind(state)?;
         let addr = web.local_addr();
         tracing::info!(address = %addr, "web console listening");
@@ -154,7 +180,7 @@ pub(crate) async fn serve_with_path(
             })
             .await
         });
-        (Some(addr), Some(task))
+        (Some(addr), Some(task), health_monitor)
     };
 
     // The proxy observes the caller's future directly; once it resolves the

@@ -1,82 +1,121 @@
 //! The background health monitor for pool endpoints.
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use proxy_pool_core::{
+    config::EndpointConfig,
     health::{HealthState, next_delay},
-    pool::Registry,
 };
 use proxy_pool_transport::health::probe_health;
-use tokio::{
-    sync::watch,
-    task::{JoinHandle, JoinSet},
-    time::sleep,
-};
+use tokio::{sync::watch, task::JoinHandle, time::sleep};
 use tracing::debug;
 
-/// Spawns one probe loop per configured endpoint and returns their join handle.
+/// How often the monitor reconciles its probe loops with the current endpoint
+/// set, so endpoints added, edited or removed at runtime take effect without a
+/// restart.
+const REFRESH: Duration = Duration::from_secs(1);
+
+/// Keeps one probe loop per configured endpoint and returns their join handle.
 ///
-/// Each loop probes immediately, then waits [`next_delay`] between probes. A
-/// `204` records a success with the measured latency; any other status, error
-/// or timeout records a failure. The endpoint's `enabled` flag is never read or
-/// written: health only records `unknown`, `healthy` or `dead`. The loops stop
-/// when `shutdown` flips to true.
+/// `source` is read again on every refresh: a new endpoint is probed
+/// immediately, an edited one restarts with its new URL, timeout and interval,
+/// and a removed one stops. Each loop probes immediately, then waits
+/// [`next_delay`] between probes. A `204` records a success with the measured
+/// latency; any other status, error or timeout records a failure. The
+/// endpoint's `enabled` flag is never read or written: health only records
+/// `unknown`, `healthy` or `dead`. The loops stop when `shutdown` flips to true.
 pub fn spawn_health_monitor(
-    registry: Arc<Registry>,
+    source: impl Fn() -> Vec<EndpointConfig> + Send + 'static,
     health: Arc<HealthState>,
     shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tasks = JoinSet::new();
-        for endpoint in registry.endpoints() {
-            let endpoint = endpoint.clone();
-            let health = Arc::clone(&health);
-            let mut shutdown = shutdown.clone();
-            tasks.spawn(async move {
-                let interval = Duration::from_secs(endpoint.health_interval_s);
-                let timeout = Duration::from_millis(endpoint.timeout_ms);
-                let url = format!("{}/health", endpoint.endpoint.trim_end_matches('/'));
-                let host = host_of(&endpoint.endpoint);
-                let mut failures = 0u32;
-                loop {
-                    if *shutdown.borrow() {
+        let mut shutdown = shutdown;
+        let mut running: HashMap<String, (EndpointConfig, JoinHandle<()>)> = HashMap::new();
+        loop {
+            let current = source();
+            running.retain(|id, (endpoint, task)| {
+                let keep = current
+                    .iter()
+                    .any(|candidate| candidate.id == *id && candidate == endpoint);
+                if !keep {
+                    task.abort();
+                }
+                keep
+            });
+            for endpoint in current {
+                if running.contains_key(&endpoint.id) {
+                    continue;
+                }
+                let task = tokio::spawn(probe_loop(
+                    endpoint.clone(),
+                    Arc::clone(&health),
+                    shutdown.clone(),
+                ));
+                running.insert(endpoint.id.clone(), (endpoint, task));
+            }
+            tokio::select! {
+                _ = sleep(REFRESH) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
-                    let started = Instant::now();
-                    match probe_health(&url, &endpoint.auth, timeout).await {
-                        Ok(204) => {
-                            health.record_success(&endpoint.id, started.elapsed());
-                            failures = 0;
-                            debug!(endpoint = %endpoint.id, host, "health probe ok");
-                        }
-                        Ok(status) => {
-                            health.record_failure(&endpoint.id);
-                            failures = failures.saturating_add(1);
-                            debug!(endpoint = %endpoint.id, host, status, "health probe failed");
-                        }
-                        Err(error) => {
-                            health.record_failure(&endpoint.id);
-                            failures = failures.saturating_add(1);
-                            debug!(endpoint = %endpoint.id, host, %error, "health probe failed");
-                        }
-                    }
-                    let delay = next_delay(interval, failures);
-                    tokio::select! {
-                        _ = sleep(delay) => {}
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                    }
                 }
-            });
+            }
         }
-        while tasks.join_next().await.is_some() {}
+        for (_, (_, task)) in running {
+            task.abort();
+        }
     })
+}
+
+/// One endpoint's probe loop: immediate probe, then interval with backoff.
+async fn probe_loop(
+    endpoint: EndpointConfig,
+    health: Arc<HealthState>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let interval = Duration::from_secs(endpoint.health_interval_s);
+    let timeout = Duration::from_millis(endpoint.timeout_ms);
+    let url = format!("{}/health", endpoint.endpoint.trim_end_matches('/'));
+    let host = host_of(&endpoint.endpoint);
+    let mut failures = 0u32;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let started = Instant::now();
+        match probe_health(&url, &endpoint.auth, timeout).await {
+            Ok(204) => {
+                health.record_success(&endpoint.id, started.elapsed());
+                failures = 0;
+                debug!(endpoint = %endpoint.id, host, "health probe ok");
+            }
+            Ok(status) => {
+                health.record_failure(&endpoint.id);
+                failures = failures.saturating_add(1);
+                debug!(endpoint = %endpoint.id, host, status, "health probe failed");
+            }
+            Err(error) => {
+                health.record_failure(&endpoint.id);
+                failures = failures.saturating_add(1);
+                debug!(endpoint = %endpoint.id, host, %error, "health probe failed");
+            }
+        }
+        let delay = next_delay(interval, failures);
+        tokio::select! {
+            _ = sleep(delay) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// The host part of an endpoint URL, for debug logs that never carry a
@@ -103,9 +142,8 @@ mod tests {
     };
 
     use proxy_pool_core::{
-        config::{Capability, Config, EndpointAuth, EndpointConfig},
+        config::{Capability, EndpointAuth, EndpointConfig},
         health::{HealthState, HealthStatus},
-        pool::Registry,
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -202,15 +240,16 @@ mod tests {
         let (addr_a, arrivals_a) = health_server(false).await;
         let (addr_b, arrivals_b) = health_server(true).await;
         let original = vec![endpoint("ep_a", addr_a), endpoint("ep_b", addr_b)];
-        let registry = Arc::new(Registry::from_config(&Config {
-            endpoints: original.clone(),
-            ..Config::default()
-        }));
-        let health = Arc::new(HealthState::new(registry.endpoints()));
+        let configured = Arc::new(Mutex::new(original.clone()));
+        let health = Arc::new(HealthState::new(&original));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let started = Instant::now();
 
-        let monitor = spawn_health_monitor(Arc::clone(&registry), Arc::clone(&health), shutdown_rx);
+        let source = {
+            let configured = Arc::clone(&configured);
+            move || configured.lock().unwrap().clone()
+        };
+        let monitor = spawn_health_monitor(source, Arc::clone(&health), shutdown_rx);
 
         // One probe loop per endpoint: both endpoints are probed independently.
         wait_until("both endpoints to be probed", || {
@@ -270,9 +309,56 @@ mod tests {
             .expect("the monitor task joins");
 
         assert_eq!(
-            registry.endpoints(),
-            original.as_slice(),
+            *configured.lock().unwrap(),
+            original,
             "health never changes the endpoint config"
         );
+    }
+
+    #[tokio::test]
+    async fn endpoints_added_or_removed_at_runtime_are_followed() {
+        let (addr_a, arrivals_a) = health_server(true).await;
+        let (addr_b, arrivals_b) = health_server(true).await;
+        let configured = Arc::new(Mutex::new(vec![endpoint("ep_a", addr_a)]));
+        let health = Arc::new(HealthState::new(&[]));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let source = {
+            let configured = Arc::clone(&configured);
+            move || configured.lock().unwrap().clone()
+        };
+        let monitor = spawn_health_monitor(source, Arc::clone(&health), shutdown_rx);
+
+        wait_until("the startup endpoint to be probed", || {
+            !times(&arrivals_a).is_empty()
+        })
+        .await;
+        assert!(times(&arrivals_b).is_empty(), "ep_b does not exist yet");
+
+        configured.lock().unwrap().push(endpoint("ep_b", addr_b));
+        wait_until("a runtime-added endpoint to be probed", || {
+            !times(&arrivals_b).is_empty()
+        })
+        .await;
+        wait_until("the runtime-added endpoint to be healthy", || {
+            health.status("ep_b") == HealthStatus::Healthy
+        })
+        .await;
+
+        configured.lock().unwrap().retain(|e| e.id != "ep_a");
+        tokio::time::sleep(INTERVAL * 5 / 2).await;
+        let after_removal = times(&arrivals_a).len();
+        tokio::time::sleep(INTERVAL * 2).await;
+        assert_eq!(
+            times(&arrivals_a).len(),
+            after_removal,
+            "a removed endpoint stops being probed"
+        );
+
+        shutdown_tx.send(true).expect("the monitor still listens");
+        timeout(WAIT, monitor)
+            .await
+            .expect("the monitor stops on shutdown")
+            .expect("the monitor task joins");
     }
 }

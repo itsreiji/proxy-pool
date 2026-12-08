@@ -182,8 +182,9 @@ impl ProxyServer {
         if let Some(pools) = &pools {
             // Detached on purpose: it observes the same shutdown channel and
             // exits on its own, so a slow probe never delays the drain.
+            let registry = Arc::clone(&pools.registry);
             spawn_health_monitor(
-                Arc::clone(&pools.registry),
+                move || registry.endpoints().to_vec(),
                 Arc::clone(&pools.health),
                 shutdown_tx.subscribe(),
             );

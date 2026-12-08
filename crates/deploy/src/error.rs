@@ -23,8 +23,10 @@ pub enum DeployError {
     InvalidAccountId,
     #[error("invalid Cloudflare worker name")]
     InvalidWorkerName,
-    #[error("Cloudflare returned an error response")]
-    CloudflareResponse,
+    #[error("Cloudflare returned HTTP {status}{}", cf_codes(.codes))]
+    CloudflareResponse { status: u16, codes: Vec<u64> },
+    #[error("Cloudflare did not return a usable workers.dev subdomain")]
+    CloudflareSubdomain,
     #[error("invalid endpoint name")]
     InvalidEndpointName,
     #[error("approved origins must be exact canonical HTTPS origins")]
@@ -81,4 +83,13 @@ pub enum DeployError {
     },
     #[error(transparent)]
     Config(#[from] CoreError),
+}
+
+/// Cloudflare's numeric error codes, never its message text.
+fn cf_codes(codes: &[u64]) -> String {
+    if codes.is_empty() {
+        return String::new();
+    }
+    let codes: Vec<String> = codes.iter().map(u64::to_string).collect();
+    format!(" (error codes {})", codes.join(", "))
 }

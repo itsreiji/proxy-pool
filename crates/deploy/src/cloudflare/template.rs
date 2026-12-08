@@ -2,8 +2,10 @@
 //!
 //! The repository sources import their sibling modules by relative path. A
 //! Workers upload carries each module separately, so the packaged copy keeps
-//! the same relative layout under flat module names and rewrites only the
-//! tunnel's cross-worker import. The entry module is always `index.js`.
+//! the same relative layout and rewrites only the tunnel's cross-worker
+//! import. The entry module is always `index.js`, and it is the only module
+//! with a default export: Cloudflare registers and routes a Worker only from
+//! that export, so the fetch entry wraps the handler library.
 
 #[derive(Debug, Clone)]
 pub struct TemplateFile {
@@ -20,6 +22,14 @@ const EGRESS: &str = include_str!("../../../../workers/fetch-relay/src/egress.js
 const TUNNEL_REPOSITORY_IMPORT: &str = "../../fetch-relay/src/index.js";
 const TUNNEL_PACKAGED_IMPORT: &str = "./fetch-relay/index.js";
 
+/// The fetch-only entry: a routed default export over the shared handler.
+/// Without it the upload succeeds but the Worker has no handler and its
+/// workers.dev route answers 404.
+const FETCH_ENTRY: &str = r#"import { handleFetch } from "./fetch-relay/index.js";
+
+export default { fetch: handleFetch };
+"#;
+
 /// The entry module name the upload metadata declares.
 pub fn main_module() -> &'static str {
     INDEX_MODULE
@@ -27,9 +37,8 @@ pub fn main_module() -> &'static str {
 
 /// The packaged modules for a tunnel or a fetch Worker.
 ///
-/// The fetch handler imports `./policy.js` and `./egress.js`, so its modules
-/// stay flat. The tunnel keeps the shared handler under `fetch-relay/`, where
-/// those same relative imports resolve unchanged.
+/// Both kinds keep the shared handler under `fetch-relay/`, where its
+/// relative imports resolve unchanged; only the entry module differs.
 pub fn files(tunnel: bool) -> Vec<TemplateFile> {
     if tunnel {
         let tunnel = TUNNEL.replace(TUNNEL_REPOSITORY_IMPORT, TUNNEL_PACKAGED_IMPORT);
@@ -56,14 +65,18 @@ pub fn files(tunnel: bool) -> Vec<TemplateFile> {
         vec![
             TemplateFile {
                 path: INDEX_MODULE,
+                contents: FETCH_ENTRY.to_string(),
+            },
+            TemplateFile {
+                path: "fetch-relay/index.js",
                 contents: HANDLER.to_string(),
             },
             TemplateFile {
-                path: "policy.js",
+                path: "fetch-relay/policy.js",
                 contents: POLICY.to_string(),
             },
             TemplateFile {
-                path: "egress.js",
+                path: "fetch-relay/egress.js",
                 contents: EGRESS.to_string(),
             },
         ]

@@ -119,6 +119,7 @@ impl HealthProbe for FakeHealth {
 
 struct Part {
     name: String,
+    filename: Option<String>,
     content_type: String,
     contents: String,
 }
@@ -152,12 +153,18 @@ fn multipart_parts(request: &Recorded) -> Vec<Part> {
             .nth(1)
             .and_then(|value| value.split('"').next())
             .expect("a part name");
+        let filename = head
+            .split("filename=\"")
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+            .map(str::to_string);
         let content_type = head
             .lines()
             .find_map(|line| line.strip_prefix("Content-Type: "))
             .expect("a part content type");
         parts.push(Part {
             name: name.into(),
+            filename,
             content_type: content_type.into(),
             contents: contents.into(),
         });
@@ -175,6 +182,7 @@ fn part<'a>(parts: &'a [Part], name: &str) -> &'a Part {
 fn metadata(parts: &[Part]) -> serde_json::Value {
     let metadata = part(parts, "metadata");
     assert_eq!(metadata.content_type, "application/json");
+    assert_eq!(metadata.filename, None, "the metadata part has no filename");
     serde_json::from_str(&metadata.contents).expect("the metadata is JSON")
 }
 
@@ -228,7 +236,7 @@ async fn the_tunnel_upload_puts_a_module_bundle_with_the_secret_only_in_metadata
     assert_eq!(request.method, Method::Put);
     assert_eq!(
         request.path,
-        format!("/accounts/{ACCOUNT}/workers/scripts/{WORKER}")
+        format!("/client/v4/accounts/{ACCOUNT}/workers/scripts/{WORKER}")
     );
     assert!(request.provider_token == PROVIDER_TOKEN);
 
@@ -261,9 +269,12 @@ async fn the_tunnel_upload_puts_a_module_bundle_with_the_secret_only_in_metadata
         "fetch-relay/policy.js",
         "fetch-relay/egress.js",
     ] {
+        let module = part(&parts, name);
+        assert_eq!(module.content_type, "application/javascript+module");
         assert_eq!(
-            part(&parts, name).content_type,
-            "application/javascript+module"
+            module.filename.as_deref(),
+            Some(name),
+            "Cloudflare resolves the module path from the filename"
         );
     }
     let index = &part(&parts, "index.js").contents;
@@ -273,7 +284,7 @@ async fn the_tunnel_upload_puts_a_module_bundle_with_the_secret_only_in_metadata
 }
 
 #[tokio::test]
-async fn the_fetch_upload_adds_the_origins_binding_and_flat_modules() {
+async fn the_fetch_upload_adds_the_origins_binding_and_a_routed_entry() {
     let transport = FakeTransport::with([response(200, "{}")]);
     let mut api = CloudflareApi::new(transport, Secret::new(PROVIDER_TOKEN.into()));
 
@@ -295,22 +306,39 @@ async fn the_fetch_upload_adds_the_origins_binding_and_flat_modules() {
     assert_eq!(origins["type"], "plain_text");
     assert_eq!(origins["text"], format!("[\"{ORIGIN}\"]"));
 
-    for name in ["index.js", "policy.js", "egress.js"] {
+    for name in [
+        "index.js",
+        "fetch-relay/index.js",
+        "fetch-relay/policy.js",
+        "fetch-relay/egress.js",
+    ] {
+        let module = part(&parts, name);
+        assert_eq!(module.content_type, "application/javascript+module");
         assert_eq!(
-            part(&parts, name).content_type,
-            "application/javascript+module"
+            module.filename.as_deref(),
+            Some(name),
+            "Cloudflare resolves the module path from the filename"
         );
     }
     let index = &part(&parts, "index.js").contents;
-    assert!(index.contains("from \"./policy.js\""));
-    assert!(index.contains("from \"./egress.js\""));
+    assert!(
+        index.contains("export default"),
+        "Cloudflare routes a Worker only from a default export"
+    );
+    assert!(index.contains("from \"./fetch-relay/index.js\""));
+    let handler = &part(&parts, "fetch-relay/index.js").contents;
+    assert!(handler.contains("from \"./policy.js\""));
+    assert!(handler.contains("from \"./egress.js\""));
 }
 
 #[tokio::test]
 async fn an_upload_error_is_not_retried_and_registers_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let config = temp_config(&dir);
-    let transport = FakeTransport::with([response(500, "{}")]);
+    let transport = FakeTransport::with([response(
+        500,
+        r#"{"success":false,"errors":[{"code":10000,"message":"provider text"}]}"#,
+    )]);
     let mut api = CloudflareApi::new(transport, Secret::new(PROVIDER_TOKEN.into()));
     let mut health = FakeHealth::new(204);
 
@@ -318,7 +346,19 @@ async fn an_upload_error_is_not_retried_and_registers_nothing() {
         .await
         .expect_err("an upload failure must stop the flow");
 
-    assert!(matches!(error, DeployError::CloudflareResponse));
+    assert!(matches!(
+        error,
+        DeployError::CloudflareResponse {
+            status: 500,
+            ref codes
+        } if codes == &[10000]
+    ));
+    let message = error.to_string();
+    assert!(message.contains("HTTP 500") && message.contains("10000"));
+    assert!(
+        !message.contains("provider text"),
+        "the provider message text is never surfaced"
+    );
     assert_eq!(
         api.transport().requests.len(),
         1,
@@ -352,11 +392,11 @@ async fn the_flow_uploads_enables_resolves_probes_and_registers_in_order() {
     assert_eq!(methods, [Method::Put, Method::Post, Method::Get]);
     assert_eq!(
         requests[1].path,
-        format!("/accounts/{ACCOUNT}/workers/scripts/{WORKER}/subdomain")
+        format!("/client/v4/accounts/{ACCOUNT}/workers/scripts/{WORKER}/subdomain")
     );
     assert_eq!(
         requests[2].path,
-        format!("/accounts/{ACCOUNT}/workers/subdomain")
+        format!("/client/v4/accounts/{ACCOUNT}/workers/subdomain")
     );
     assert!(
         requests
@@ -418,7 +458,7 @@ async fn a_subdomain_resolution_failure_registers_nothing() {
         .await
         .expect_err("an unresolved subdomain must stop the flow");
 
-    assert!(matches!(error, DeployError::CloudflareResponse));
+    assert!(matches!(error, DeployError::CloudflareSubdomain));
     assert!(health.calls.is_empty(), "no credential may be sent");
     assert_eq!(endpoint_count(&config), 0);
     assert_no_credentials(&error.to_string());

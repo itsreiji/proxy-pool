@@ -52,6 +52,8 @@ async function openTunnel(env, headers = {}) {
   const response = await upgrade(env, headers);
   assert.equal(response.status, 101);
   assert.ok(response.webSocket);
+  // The real client consumes binary frames directly.
+  response.webSocket.binaryType = "arraybuffer";
   return { client: response.webSocket, queue: messageQueue(response.webSocket) };
 }
 

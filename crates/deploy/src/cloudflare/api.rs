@@ -1,6 +1,6 @@
 //! Cloudflare provider API contracts and the injectable provider client.
 //!
-//! Endpoints follow the documented Workers API:
+//! Endpoints follow the documented Workers API, all under [`API_PREFIX`]:
 //! `PUT /accounts/{id}/workers/scripts/{name}` (multipart module upload),
 //! `POST /accounts/{id}/workers/scripts/{name}/subdomain` and
 //! `GET /accounts/{id}/workers/subdomain`.
@@ -18,6 +18,10 @@ use super::{
 
 /// The Workers runtime date the packaged sources are reviewed against.
 pub const COMPATIBILITY_DATE: &str = "2026-12-04";
+
+/// Cloudflare's REST API base path. Every request path starts with it; without
+/// it the API answers 404 "No route for that URI".
+pub const API_PREFIX: &str = "/client/v4";
 
 pub struct CloudflareApi<T> {
     transport: T,
@@ -86,15 +90,15 @@ impl<T: Transport> CloudflareApi<T> {
             "bindings": bindings,
         });
         let metadata =
-            serde_json::to_vec(&metadata).map_err(|_| DeployError::CloudflareResponse)?;
+            serde_json::to_vec(&metadata).map_err(|_| DeployError::CloudflareSubdomain)?;
         let modules = template::files(kind == RelayKind::Tunnel);
         let boundary = boundary(&metadata, &modules);
         let body = multipart_body(&boundary, &metadata, &modules);
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 Method::Put,
                 format!(
-                    "/accounts/{}/workers/scripts/{}",
+                    "{API_PREFIX}/accounts/{}/workers/scripts/{}",
                     segment(account_id),
                     segment(worker_name)
                 ),
@@ -106,7 +110,10 @@ impl<T: Transport> CloudflareApi<T> {
         match status {
             200 | 201 => Ok(()),
             401 | 403 => Err(DeployError::AccessDenied),
-            _ => Err(DeployError::CloudflareResponse),
+            _ => Err(DeployError::CloudflareResponse {
+                status,
+                codes: error_codes(&body),
+            }),
         }
     }
 
@@ -118,12 +125,12 @@ impl<T: Transport> CloudflareApi<T> {
         worker_name: &str,
     ) -> Result<(), DeployError> {
         let body = serde_json::to_vec(&json!({ "enabled": true }))
-            .map_err(|_| DeployError::CloudflareResponse)?;
-        let (status, _) = self
+            .map_err(|_| DeployError::CloudflareSubdomain)?;
+        let (status, body) = self
             .send(
                 Method::Post,
                 format!(
-                    "/accounts/{}/workers/scripts/{}/subdomain",
+                    "{API_PREFIX}/accounts/{}/workers/scripts/{}/subdomain",
                     segment(account_id),
                     segment(worker_name)
                 ),
@@ -134,7 +141,10 @@ impl<T: Transport> CloudflareApi<T> {
         match status {
             200 | 201 => Ok(()),
             401 | 403 => Err(DeployError::AccessDenied),
-            _ => Err(DeployError::CloudflareResponse),
+            _ => Err(DeployError::CloudflareResponse {
+                status,
+                codes: error_codes(&body),
+            }),
         }
     }
 
@@ -143,7 +153,10 @@ impl<T: Transport> CloudflareApi<T> {
         let (status, body) = self
             .send(
                 Method::Get,
-                format!("/accounts/{}/workers/subdomain", segment(account_id)),
+                format!(
+                    "{API_PREFIX}/accounts/{}/workers/subdomain",
+                    segment(account_id)
+                ),
                 None,
                 None,
             )
@@ -151,7 +164,10 @@ impl<T: Transport> CloudflareApi<T> {
         match status {
             200 => subdomain_from_json(&body),
             401 | 403 => Err(DeployError::AccessDenied),
-            _ => Err(DeployError::CloudflareResponse),
+            _ => Err(DeployError::CloudflareResponse {
+                status,
+                codes: error_codes(&body),
+            }),
         }
     }
 }
@@ -167,6 +183,7 @@ fn multipart_body(boundary: &str, metadata: &[u8], modules: &[template::Template
         &mut body,
         boundary,
         "metadata",
+        None,
         "application/json",
         metadata,
     );
@@ -176,6 +193,7 @@ fn multipart_body(boundary: &str, metadata: &[u8], modules: &[template::Template
             &mut body,
             boundary,
             module.path,
+            Some(module.path),
             "application/javascript+module",
             module.contents.as_bytes(),
         );
@@ -184,10 +202,23 @@ fn multipart_body(boundary: &str, metadata: &[u8], modules: &[template::Template
     body
 }
 
-fn part(body: &mut Vec<u8>, boundary: &str, name: &str, content_type: &str, contents: &[u8]) {
+/// One multipart part. A module's `filename` is its module path: Cloudflare
+/// resolves imports and `main_module` from the filename, not the part name.
+fn part(
+    body: &mut Vec<u8>,
+    boundary: &str,
+    name: &str,
+    filename: Option<&str>,
+    content_type: &str,
+    contents: &[u8],
+) {
+    let disposition = match filename {
+        Some(filename) => format!("form-data; name=\"{name}\"; filename=\"{filename}\""),
+        None => format!("form-data; name=\"{name}\""),
+    };
     body.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: {disposition}\r\nContent-Type: {content_type}\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -215,16 +246,34 @@ fn boundary(metadata: &[u8], modules: &[template::TemplateFile]) -> String {
     }
 }
 
+/// Cloudflare's numeric error codes from an error body. The message text is
+/// never read, so nothing the provider echoes can reach a log or the API.
+fn error_codes(body: &[u8]) -> Vec<u64> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    value
+        .get("errors")
+        .and_then(|errors| errors.as_array())
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|error| error.get("code").and_then(|code| code.as_u64()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn subdomain_from_json(body: &[u8]) -> Result<String, DeployError> {
     let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| DeployError::CloudflareResponse)?;
+        serde_json::from_slice(body).map_err(|_| DeployError::CloudflareSubdomain)?;
     let subdomain = value
         .get("result")
         .and_then(|result| result.get("subdomain"))
         .and_then(|subdomain| subdomain.as_str())
-        .ok_or(DeployError::CloudflareResponse)?;
+        .ok_or(DeployError::CloudflareSubdomain)?;
     if !is_dns_label(subdomain) {
-        return Err(DeployError::CloudflareResponse);
+        return Err(DeployError::CloudflareSubdomain);
     }
     Ok(subdomain.to_ascii_lowercase())
 }
@@ -272,6 +321,18 @@ mod tests {
     }
 
     #[test]
+    fn provider_error_codes_are_read_without_the_message_text() {
+        assert_eq!(
+            error_codes(
+                br#"{"success":false,"errors":[{"code":10000,"message":"text"},{"code":9106}],"messages":[]}"#
+            ),
+            vec![10000, 9106]
+        );
+        assert!(error_codes(b"{}").is_empty());
+        assert!(error_codes(b"not json").is_empty());
+    }
+
+    #[test]
     fn a_subdomain_response_must_carry_a_dns_label() {
         assert_eq!(
             subdomain_from_json(br#"{"result":{"subdomain":"team-name"}}"#).unwrap(),
@@ -286,7 +347,7 @@ mod tests {
         ] {
             assert!(matches!(
                 subdomain_from_json(body),
-                Err(DeployError::CloudflareResponse)
+                Err(DeployError::CloudflareSubdomain)
             ));
         }
     }

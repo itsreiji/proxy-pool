@@ -14,6 +14,9 @@ export class FakeWebSocket {
     this.peer = null;
     this.listeners = new Map();
     this.closed = false;
+    // The platform's default: binary frames arrive as Blob unless the
+    // receiving side asks for ArrayBuffer.
+    this.binaryType = "blob";
   }
 
   accept() {}
@@ -38,7 +41,10 @@ export class FakeWebSocket {
   send(data) {
     if (this.closed) throw new Error("websocket is closed");
     const payload = toPayload(data);
-    queueMicrotask(() => this.peer?.dispatch("message", { data: payload }));
+    const binary = typeof payload !== "string" && this.peer?.binaryType !== "arraybuffer";
+    queueMicrotask(() =>
+      this.peer?.dispatch("message", { data: binary ? new Blob([payload]) : payload }),
+    );
   }
 
   close() {

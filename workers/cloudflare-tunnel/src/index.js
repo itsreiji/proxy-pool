@@ -30,6 +30,9 @@ export default {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
+    // The runtime delivers binary frames as Blob unless this is set; the
+    // handshake and the byte pipe only accept ArrayBuffer.
+    server.binaryType = "arraybuffer";
     handleSession(server).catch(() => closeQuietly(server));
     return new Response(null, { status: 101, webSocket: client });
   },

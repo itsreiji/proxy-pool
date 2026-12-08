@@ -88,7 +88,10 @@ impl CloudflareProvider for FakeProvider {
             relay_token: relay_token.into(),
         });
         if self.fail_upload {
-            Err(DeployError::CloudflareResponse)
+            Err(DeployError::CloudflareResponse {
+                status: 500,
+                codes: Vec::new(),
+            })
         } else {
             Ok(())
         }

@@ -126,6 +126,40 @@ fn init_honors_the_initial_login_and_jwt_token_from_env() {
 }
 
 #[test]
+fn init_honors_the_proxy_credentials_from_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let password = "test-proxy-password";
+
+    let output = proxy_pool()
+        .args(["init", "--config"])
+        .arg(&path)
+        .env("PROXY_USER", "edge")
+        .env("PROXY_PASS", password)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines[2].starts_with("proxy auth: edge / "),
+        "the proxy user is used"
+    );
+
+    let config = fs::read_to_string(&path).unwrap();
+    assert!(config.contains("username = \"edge\""));
+    assert!(
+        !config.contains(password),
+        "the proxy password is stored as a hash only"
+    );
+}
+
+#[test]
 fn init_rejects_a_short_jwt_token_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

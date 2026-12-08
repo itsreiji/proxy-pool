@@ -13,12 +13,15 @@ use proxy_pool_cli::{Error, resolve_config_path};
 const JWT_TOKEN_ENV: &str = "JWT_TOKEN";
 const INITIAL_USER_ENV: &str = "INITIAL_USER";
 const INITIAL_PASS_ENV: &str = "INITIAL_PASS";
+const PROXY_USER_ENV: &str = "PROXY_USER";
+const PROXY_PASS_ENV: &str = "PROXY_PASS";
 
 /// A shorter token weakens the HS256 session signatures.
 const MIN_JWT_TOKEN_LEN: usize = 32;
 
 /// Writes a new config. `JWT_TOKEN`, `INITIAL_USER` and `INITIAL_PASS` in the
-/// environment replace the generated web session secret and web login.
+/// environment replace the generated web session secret and web login, and
+/// `PROXY_USER` and `PROXY_PASS` replace the generated proxy credentials.
 #[derive(clap::Args)]
 pub struct Args {
     /// Config file path
@@ -38,7 +41,9 @@ pub fn run(args: Args) -> Result<(), Error> {
         )));
     }
 
-    let proxy_password = random_password(16);
+    let proxy_password = env_value(PROXY_PASS_ENV).unwrap_or_else(|| random_password(16));
+    let proxy_username =
+        env_value(PROXY_USER_ENV).unwrap_or_else(|| ProxyConfig::default().username);
     let web_password = env_value(INITIAL_PASS_ENV).unwrap_or_else(|| random_password(16));
     let jwt_secret = match env_value(JWT_TOKEN_ENV) {
         Some(token) => {
@@ -54,6 +59,7 @@ pub fn run(args: Args) -> Result<(), Error> {
     let web_username = env_value(INITIAL_USER_ENV).unwrap_or_else(|| WebConfig::default().username);
 
     let proxy = ProxyConfig {
+        username: proxy_username,
         password_hash: Some(hash_password(&proxy_password)?),
         ..ProxyConfig::default()
     };

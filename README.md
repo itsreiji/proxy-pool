@@ -47,6 +47,10 @@ Release archives are built by `scripts/release.sh` into `dist/`:
 `SHA256SUMS`. They are statically linked and contain the binary, the systemd
 unit (`proxy-pool.service`), the README and both licenses; see
 [docs/specs/DEPLOYMENT-PLAN.md](docs/specs/DEPLOYMENT-PLAN.md) for the unit
+
+Or build the container image: `docker build -t proxy-pool .` (add
+`--build-arg EMBED_UI=true` after `crates/ui/build.sh` to embed the console);
+the deployment plan covers running it.
 install steps.
 
 - Spec: [docs/PLAN.md](docs/PLAN.md)

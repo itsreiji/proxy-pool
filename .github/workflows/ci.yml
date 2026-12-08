@@ -26,3 +26,9 @@ jobs:
           tar -xzf dist/proxy-pool-v*-x86_64-unknown-linux-musl.tar.gz -C /tmp/pkg
           /tmp/pkg/proxy-pool --version
           /tmp/pkg/proxy-pool --help
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t proxy-pool:ci .
+      - run: docker run --rm proxy-pool:ci --version

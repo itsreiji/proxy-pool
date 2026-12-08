@@ -529,6 +529,19 @@ succeeded but the workers.dev route answered 404.
 Not run: the release workflow itself, `gh release create`, the aarch64 arm
 runner, and systemd start/stop on a real machine.
 
+### Container image (2026-12-08)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Image build | `docker build -t proxy-pool:dev .` | built, 30.7 MB |
+| Binary | `docker run --rm proxy-pool:dev --version` | `proxy-pool 0.1.0` |
+| Health | container with `--bind 0.0.0.0:3333`, web `0.0.0.0:8787` | `/healthz` 200, proxy without credentials 407 |
+| Graceful stop | `docker stop` | `shutdown complete` in the log |
+| Embedded UI | `docker build --build-arg EMBED_UI=true` | the served page is the real bundle, not the notice |
+
+The image binds loopback by default inside the container, so published ports
+only work with `0.0.0.0` binds, as documented.
+
 ### Conservative scope and remaining work
 
 - FR-047 remains partial/planned: fetch deadlines are implemented, legacy

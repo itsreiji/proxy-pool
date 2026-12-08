@@ -51,7 +51,8 @@ the document gets fixed in the same change.
   not wired because code scanning needs GitHub Advanced Security on a private
   repository (it is free on public ones).
 - Container: `docker build -t proxy-pool .` (add
-  `--build-arg EMBED_UI=true` after building the UI).
+  `--build-arg EMBED_UI=true` after building the UI) or `docker compose
+  build` for the bundled `docker-compose.yml`.
 - The version lives in `crates/cli/Cargo.toml`. Every release adds a
   `CHANGELOG.md` section, then a `vX.Y.Z` tag; the release workflow refuses a
   tag that does not match the version.

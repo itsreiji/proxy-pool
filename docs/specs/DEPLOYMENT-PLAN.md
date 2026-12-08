@@ -53,6 +53,16 @@ docker run -d --name proxy-pool -p 3333:3333 -p 127.0.0.1:8787:8787 \
 
 `XDG_CONFIG_HOME=/etc`, so the default config path inside the container is `/etc/proxy-pool/config.toml`, the same file the systemd unit uses.
 
+Or use the bundled `docker-compose.yml`:
+
+```sh
+docker compose build
+docker compose run --rm proxy-pool init
+docker compose up -d
+```
+
+It keeps the config in the `proxy-pool-config` volume, starts the proxy on `0.0.0.0:3333`, publishes the console only on the host's `127.0.0.1:8787`, drops all capabilities, sets `no-new-privileges` and reads `.env` when present.
+
 Listeners bound to loopback inside the container are unreachable through published ports, so the container needs `0.0.0.0` binds (allowed because `init` sets credentials): `--bind 0.0.0.0:3333` for the proxy, and `[web] bind = "0.0.0.0:8787"` for the console. Keep the console's host-side publish on `127.0.0.1` (as above) or leave it unpublished and reach it with `docker exec`, because it has no TLS. The image has a `HEALTHCHECK` on `http://127.0.0.1:8787/healthz`, `STOPSIGNAL SIGTERM` (the process drains), and a `docker stop` therefore behaves like `systemctl stop`. The `EMBED_UI` build argument defaults to `false`; `true` requires `crates/ui/dist` from `crates/ui/build.sh` and fails the build if it is missing. No deb/rpm or Homebrew formula exists.
 
 ## Worker deployment

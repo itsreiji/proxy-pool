@@ -1,0 +1,38 @@
+# proxy-pool via Docker Compose.
+#
+#   cp .env.example .env          # optional: init reads it
+#   docker compose build
+#   docker compose run --rm proxy-pool init
+#   docker compose up -d
+#
+# Listener addresses come from the config (defaults are loopback inside the
+# container). The proxy is started on 0.0.0.0 below so clients outside the
+# container can reach it; the console needs `[web] bind = "0.0.0.0:8787"` in
+# the config to be reachable through its published port, which stays on the
+# host's loopback. See docs/specs/DEPLOYMENT-PLAN.md.
+
+services:
+  proxy-pool:
+    build:
+      context: .
+      args:
+        EMBED_UI: ${EMBED_UI:-false}
+    image: proxy-pool:latest
+    container_name: proxy-pool
+    restart: unless-stopped
+    command: ["run", "--bind", "0.0.0.0:3333"]
+    ports:
+      - "3333:3333"
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - proxy-pool-config:/etc/proxy-pool
+    env_file:
+      - path: .env
+        required: false
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+
+volumes:
+  proxy-pool-config:

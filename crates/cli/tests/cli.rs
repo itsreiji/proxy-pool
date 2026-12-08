@@ -88,6 +88,63 @@ fn assert_credential_line(line: &str, prefix: &str) {
 }
 
 #[test]
+fn init_honors_the_initial_login_and_jwt_token_from_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let password = "test-initial-password";
+    let jwt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let output = proxy_pool()
+        .args(["init", "--config"])
+        .arg(&path)
+        .env("INITIAL_USER", "operator")
+        .env("INITIAL_PASS", password)
+        .env("JWT_TOKEN", jwt)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines[1].starts_with("web login:  operator / "),
+        "the initial user is used"
+    );
+
+    let config = fs::read_to_string(&path).unwrap();
+    assert!(config.contains("username = \"operator\""));
+    assert!(config.contains(&format!("jwt_secret = \"{jwt}\"")));
+    assert!(config.contains("password_hash = \""));
+    assert!(
+        !config.contains(password),
+        "the initial password is stored as a hash only"
+    );
+}
+
+#[test]
+fn init_rejects_a_short_jwt_token_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let output = proxy_pool()
+        .args(["init", "--config"])
+        .arg(&path)
+        .env("JWT_TOKEN", "short")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "a short JWT token is rejected");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("JWT_TOKEN"),
+        "the error names the variable"
+    );
+    assert!(!path.exists(), "nothing is written");
+}
+
+#[test]
 fn check_accepts_generated_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

@@ -6,6 +6,9 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A manual run is a dry run: it builds and smokes both targets but never
+  # publishes, so the first tag is not the first execution.
+  workflow_dispatch:
 
 jobs:
   ui:
@@ -59,6 +62,7 @@ jobs:
 
   publish:
     needs: release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write

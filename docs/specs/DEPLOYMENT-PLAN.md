@@ -1,6 +1,6 @@
 # Deployment plan
 
-Scope: how proxy-pool is built and deployed today (M1-M4) and what release packaging will add (M7). No release has been cut yet. Items marked Planned are not in the repo yet.
+Scope: how proxy-pool is built, packaged and deployed today (M1-M7). No release has been cut yet. Items marked Planned are not in the repo yet.
 
 ## Artifacts
 
@@ -8,6 +8,7 @@ Scope: how proxy-pool is built and deployed today (M1-M4) and what release packa
 - `proxy-pool-cloudflare-tunnel`: the Worker in `workers/cloudflare-tunnel/`, deployed separately with wrangler.
 - Web UI bundle: built by `crates/ui/build.sh` and embedded in the binary with `--features embedded-ui`, so a release stays one file.
 - Vercel fetch adapter: `workers/vercel-fetch/`, packaged and deployed by `proxy-pool deploy vercel`; fetch-only, with provider egress disabled.
+- Release archives: `dist/proxy-pool-v<version>-<target>.tar.gz` and `dist/SHA256SUMS`, produced by `scripts/release.sh` (M7).
 
 ## Build
 
@@ -20,13 +21,26 @@ cargo build --release
 
 The release profile is set in the workspace `Cargo.toml`: `lto = "thin"`, `strip = true`. The workspace produces one binary today.
 
-## Packaging targets (M7, Planned)
+## Release packaging (M7)
 
-- Linux binaries for x86_64 and aarch64. `docs/PLAN.md` says static, which points at the `-musl` targets, but the exact target triples and linking strategy are still an open decision.
-- SHA-256 checksums published next to each archive.
-- `cargo install --path crates/cli` for people who build locally.
-- A systemd unit example shipped in the repo and in the docs.
-- No container image, deb/rpm or Homebrew formula is planned in `docs/PLAN.md`; adding one is a new decision.
+The target triples are decided: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, statically linked against musl. `scripts/release.sh` builds the CLI through `cargo gc` when cargo-gc is installed (plain `cargo` otherwise), embeds the UI bundle when `dx` and the wasm target are available, and writes to `dist/`:
+
+- `proxy-pool-v<version>-x86_64-unknown-linux-musl.tar.gz`
+- `proxy-pool-v<version>-aarch64-unknown-linux-musl.tar.gz`
+- `SHA256SUMS` (regenerated from every archive in the output directory)
+
+Each archive holds `proxy-pool`, `proxy-pool.service`, `README.md`, `LICENSE-MIT` and `LICENSE-APACHE`.
+
+```sh
+scripts/release.sh                                           # both targets
+scripts/release.sh --target aarch64-unknown-linux-musl --no-ui
+```
+
+`--no-ui` skips the Dioxus bundle; without it the script embeds the UI when possible and warns when it is not. `--out <dir>` changes the output directory. Prerequisites per target are `rustup target add <triple>` and a musl C compiler for `ring` (`musl-tools` on the native arch, a cross `*-linux-musl-gcc` otherwise). CI builds the x86_64 archive and verifies its checksum.
+
+`cargo install --path crates/cli` remains the local install path.
+
+No container image, deb/rpm or Homebrew formula is planned in `docs/PLAN.md`; adding one is a new decision.
 
 ## Worker deployment
 
@@ -100,31 +114,65 @@ auth = { type = "token", token = "<relay token>" }
 
 The relay's `MAGPIE_RELAY_ALLOWED_ORIGINS` must contain the same exact origin; either list alone approves nothing. An endpoint is not a pool: add it to `[[pools]]` and a `[[bindings]]` entry before traffic uses it, and remember that provider egress is still disabled.
 
-## systemd unit (M7, Planned)
+## systemd unit (M7)
 
-`docs/PLAN.md` section 10 calls for a unit example. A planned shape, not shipped today:
+The unit ships at `packaging/systemd/proxy-pool.service` and inside each release archive. It runs the binary as a dedicated `proxy-pool` user with `/etc/proxy-pool/config.toml`, `Restart=on-failure`, and hardening: `NoNewPrivileges`, `ProtectSystem=strict` with `ReadWritePaths=/etc/proxy-pool` (the console saves settings) and `StateDirectory=proxy-pool`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`.
 
 ```ini
 [Unit]
-Description=proxy-pool
+Description=proxy-pool proxy and web console
 After=network-online.target
+Wants=network-online.target
 
 [Service]
+Type=simple
 User=proxy-pool
+Group=proxy-pool
 ExecStart=/usr/local/bin/proxy-pool run --config /etc/proxy-pool/config.toml
 Environment=RUST_LOG=info
 Restart=on-failure
+RestartSec=2
+ReadWritePaths=/etc/proxy-pool
+StateDirectory=proxy-pool
+StateDirectoryMode=0700
 NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-The service needs read access to the config and, once the HTTPS listener exists (M6), to the TLS cert and key. `Restart=on-failure` does not cover a clean Ctrl-C stop.
+Install:
+
+```sh
+sudo useradd --system --home /var/lib/proxy-pool --shell /usr/sbin/nologin proxy-pool
+sudo install -d -m 0700 -o proxy-pool -g proxy-pool /etc/proxy-pool
+sudo -u proxy-pool proxy-pool init --config /etc/proxy-pool/config.toml
+sudo install -m 0644 proxy-pool.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now proxy-pool
+```
+
+`init` prints the web and proxy credentials once; the unit then reads the config as the `proxy-pool` user. The service needs read access to the TLS cert and key once the HTTPS listener is configured. `Restart=on-failure` does not cover a clean `systemctl stop`.
 
 ## Versioning
 
-All workspace crates are version 0.1.0. The binary prints its version through clap (`proxy-pool --version`). The project is pre-1.0: minor bumps may change config or CLI behavior, and the config carries an explicit `schema` number. Release tags are the planned version marker; no release has been cut yet.
+All workspace crates are version 0.1.0. The binary prints its version through clap (`proxy-pool --version`). The project is pre-1.0: minor bumps may change config or CLI behavior, and the config carries an explicit `schema` number.
+
+Cutting a release:
+
+1. Set the version in `crates/cli/Cargo.toml` and add a `## [vX.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`.
+2. Commit as `chore(release): vX.Y.Z`.
+3. `git tag -a vX.Y.Z -m vX.Y.Z` and `git push origin main vX.Y.Z`.
+
+The tag triggers `.github/workflows/release.yml`: it builds the UI bundle, builds and smoke-tests both musl archives, and publishes a GitHub release with the archives, `SHA256SUMS` and the matching CHANGELOG section as release notes. `scripts/release.sh` refuses a tag that does not match `crates/cli/Cargo.toml`.
 
 ## Config schema and migrations
 
@@ -134,7 +182,7 @@ All workspace crates are version 0.1.0. The binary prints its version through cl
 
 1. Read the release notes for schema or CLI changes.
 2. Back up the config (0600) and the current binary.
-3. Stop the service (Ctrl-C in the foreground, or `systemctl stop` once the unit exists).
+3. Stop the service (`systemctl stop proxy-pool`, or Ctrl-C in the foreground).
 4. Replace the binary.
 5. Run `proxy-pool check --config <path>`.
 6. Start it and watch the log for `proxy listening on ...`.

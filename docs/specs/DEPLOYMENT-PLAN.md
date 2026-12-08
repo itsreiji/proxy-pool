@@ -162,6 +162,43 @@ sudo systemctl enable --now proxy-pool
 
 `init` prints the web and proxy credentials once; the unit then reads the config as the `proxy-pool` user. The service needs read access to the TLS cert and key once the HTTPS listener is configured. `Restart=on-failure` does not cover a clean `systemctl stop`.
 
+## Production deployment checklist
+
+On the target host, as root:
+
+1. Download the archive for the host architecture and its `SHA256SUMS` from
+   the GitHub release; `sha256sum -c SHA256SUMS` must pass before anything is
+   installed.
+2. `tar -xzf proxy-pool-v<version>-<triple>.tar.gz` and
+   `sudo install -m 0755 proxy-pool /usr/local/bin/proxy-pool`.
+3. Create the service user and config directory, then initialize:
+
+   ```sh
+   sudo useradd --system --home /var/lib/proxy-pool --shell /usr/sbin/nologin proxy-pool
+   sudo install -d -m 0700 -o proxy-pool -g proxy-pool /etc/proxy-pool
+   sudo -u proxy-pool proxy-pool init --config /etc/proxy-pool/config.toml
+   ```
+
+   Save the printed web and proxy credentials immediately; nothing can
+   reveal them later.
+4. `sudo install -m 0644 proxy-pool.service /etc/systemd/system/` then
+   `sudo systemctl daemon-reload && sudo systemctl enable --now proxy-pool`.
+5. Verify: `proxy-pool check --config /etc/proxy-pool/config.toml`,
+   `curl -s http://127.0.0.1:8787/healthz` (200), and one request through the
+   proxy without credentials (407).
+
+Networking:
+
+- The proxy bind is the public surface. Open only that port (default 3333)
+  in the firewall and bind it to the address clients reach (`[proxy] bind`,
+  or `run --bind`).
+- The web console has no TLS of its own. Keep `[web] bind` on loopback and
+  reach it through an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 host`), or
+  terminate TLS in a reverse proxy in front of it. Never expose port 8787
+  directly to an untrusted network.
+- On a Tailscale host, bind the proxy to the tailnet address (or 0.0.0.0)
+  and leave the console on loopback; clients then use the tailnet IP.
+
 ## Versioning
 
 All workspace crates are version 0.1.0. The binary prints its version through clap (`proxy-pool --version`). The project is pre-1.0: minor bumps may change config or CLI behavior, and the config carries an explicit `schema` number.
@@ -181,21 +218,24 @@ The tag triggers `.github/workflows/release.yml`: it builds the UI bundle, build
 ## Upgrade procedure
 
 1. Read the release notes for schema or CLI changes.
-2. Back up the config (0600) and the current binary.
-3. Stop the service (`systemctl stop proxy-pool`, or Ctrl-C in the foreground).
-4. Replace the binary.
+2. Back up the config (0600) and the current binary (keep the previous
+   archive: it is the rollback artifact).
+3. Verify the new archive's checksum, then stop the service
+   (`systemctl stop proxy-pool`, or Ctrl-C in the foreground). The process
+   drains on SIGTERM.
+4. Replace `/usr/local/bin/proxy-pool` with the new binary.
 5. Run `proxy-pool check --config <path>`.
-6. Start it and watch the log for `proxy listening on ...`.
-7. Send one test request through the proxy.
+6. Start it and watch the log for `proxy listening ...`.
+7. Send one test request through the proxy and open the console.
 
 ## Rollback procedure
 
-Keep the previous binary and a copy of the config that matches it.
+Keep the previous binary (or archive) and a copy of the config that matches it.
 
 1. Stop the service.
 2. Restore the previous binary.
 3. Restore the previous config if the schema changed.
-4. Start and run `proxy-pool check`.
+4. Start and run `proxy-pool check`; the console shows the restored version.
 
 A newer config may not load in an older binary; that is why the config backup is part of the rollback pair.
 

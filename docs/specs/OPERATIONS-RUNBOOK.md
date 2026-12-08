@@ -15,7 +15,15 @@ RUST_LOG=debug proxy-pool run   # verbose
 - Stop with Ctrl-C. The server stops accepting, signals active tunnels, drains for up to 5 seconds, then aborts what is left.
 - Restart by stopping and running again. There is no reload command, so a config change needs a restart.
 - `proxy-pool run --bind <addr>` overrides the proxy bind for that run only.
-- A systemd unit is Planned (M7). Until then use a process supervisor of your choice or the foreground shell.
+- A systemd unit ships at `packaging/systemd/proxy-pool.service` (install steps in `DEPLOYMENT-PLAN.md`); otherwise use a process supervisor of your choice or the foreground shell.
+
+## Production deployment
+
+The full checklist lives in `DEPLOYMENT-PLAN.md` ("Production deployment
+checklist"): checksum, install, service user, `init`, systemd unit,
+verification. Keep the web console on loopback behind an SSH tunnel or a
+TLS reverse proxy; only the proxy port is public. `systemctl stop` drains
+(HTTP, HTTPS, SOCKS5, tunnels) because the binary handles SIGTERM.
 
 ## Status
 

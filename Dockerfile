@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     fi && \
     cp target/release/proxy-pool /usr/local/bin/proxy-pool
 
-FROM alpine:3.22 AS runtime
+FROM alpine:3.25 AS runtime
 RUN apk add --no-cache ca-certificates && \
     adduser -D -H -u 10001 -h /var/lib/proxy-pool proxy-pool && \
     mkdir -p /etc/proxy-pool /var/lib/proxy-pool /usr/share/proxy-pool && \
